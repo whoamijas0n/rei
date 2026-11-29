@@ -686,12 +686,14 @@ try:
     from netmiko.exceptions import (
         NetmikoAuthenticationException as _NetmikoAuthError,
         NetmikoTimeoutException as _NetmikoTimeoutError,
+        ReadTimeout as _NetmikoReadTimeout,
     )
     NETMIKO_AVAILABLE = True
 except ImportError:
     _NetmikoConnectHandler = None  # type: ignore
     _NetmikoAuthError = Exception  # type: ignore
     _NetmikoTimeoutError = TimeoutError  # type: ignore
+    _NetmikoReadTimeout = TimeoutError  # type: ignore
     NETMIKO_AVAILABLE = False
 
 
@@ -791,7 +793,6 @@ class CiscoSerialPlugin(IDiagnosticPlugin):
             "fast_cli": False,
             "conn_timeout": 15,
             "banner_timeout": 15,
-            "read_timeout_override": 20.0,
             "serial_settings": {
                 "port": device,
                 "baudrate": probe.baudrate,
@@ -806,6 +807,97 @@ class CiscoSerialPlugin(IDiagnosticPlugin):
         if not NETMIKO_AVAILABLE or _NetmikoConnectHandler is None:
             raise RuntimeError("La libreria netmiko no esta instalada en el entorno.")
         return _NetmikoConnectHandler(**params)
+
+    @staticmethod
+    def _abort_enable_prompt(conn: Any) -> None:
+        """Aborta un prompt 'Password:' de enable en curso para dejar la consola limpia en '>'."""
+        try:
+            if hasattr(conn, "write_channel"):
+                conn.write_channel("\x03\r")
+                time.sleep(0.30)
+            if hasattr(conn, "clear_buffer"):
+                conn.clear_buffer()
+        except Exception:
+            pass
+
+    def _try_enter_enable_mode(self, conn: Any, enable_secret: str) -> Tuple[bool, str]:
+        """
+        Intenta elevar a modo privilegiado (#) de forma rápida (< 4s) y limpia.
+        Retorna (exito, motivo) donde motivo es: 'ok' | 'need_secret' | 'bad_secret' | 'unsupported'.
+        """
+        has_channel_api = hasattr(conn, "write_channel") and hasattr(conn, "read_until_pattern")
+        if has_channel_api:
+            try:
+                if hasattr(conn, "clear_buffer"):
+                    conn.clear_buffer()
+                conn.write_channel("enable\n")
+                resp = str(
+                    conn.read_until_pattern(
+                        pattern=r"(?:[Pp]assword:|#|denied|invalid|Bad secrets)",
+                        read_timeout=3.5,
+                    )
+                    or ""
+                )
+            except (_NetmikoReadTimeout, _NetmikoTimeoutError, TimeoutError):
+                self._abort_enable_prompt(conn)
+                return (False, "need_secret" if not enable_secret else "bad_secret")
+
+            resp_low = resp.lower()
+            if "#" in resp and "password:" not in resp_low and "denied" not in resp_low:
+                if hasattr(conn, "set_base_prompt"):
+                    try:
+                        conn.set_base_prompt()
+                    except Exception:
+                        pass
+                return True, "ok"
+
+            if "password:" in resp_low:
+                if not enable_secret:
+                    self._abort_enable_prompt(conn)
+                    return False, "need_secret"
+
+                try:
+                    conn.write_channel(f"{enable_secret}\n")
+                    auth_resp = str(
+                        conn.read_until_pattern(
+                            pattern=r"(?:#|[Pp]assword:|Bad secrets|Access denied|>)",
+                            read_timeout=4.0,
+                        )
+                        or ""
+                    )
+                except (_NetmikoReadTimeout, _NetmikoTimeoutError, TimeoutError):
+                    self._abort_enable_prompt(conn)
+                    return False, "bad_secret"
+
+                auth_low = auth_resp.lower()
+                if (
+                    "#" in auth_resp
+                    and "password:" not in auth_low
+                    and "bad secrets" not in auth_low
+                    and "access denied" not in auth_low
+                ):
+                    if hasattr(conn, "set_base_prompt"):
+                        try:
+                            conn.set_base_prompt()
+                        except Exception:
+                            pass
+                    return True, "ok"
+
+                self._abort_enable_prompt(conn)
+                return False, "bad_secret"
+
+            return False, "unsupported"
+
+        # Respaldo para conexiones simples (ej. mocks unitarios sin write_channel)
+        if hasattr(conn, "enable"):
+            try:
+                conn.enable()
+                return True, "ok"
+            except (ValueError, _NetmikoAuthError, _NetmikoTimeoutError, _NetmikoReadTimeout, TimeoutError) as en_ex:
+                logger.info(f"Switch requiere clave enable o rechazo enable ({en_ex}).")
+                return (False, "need_secret" if not enable_secret else "bad_secret")
+
+        return False, "unsupported"
 
     def _resolve_profile_after_connect(
         self,
@@ -1095,27 +1187,47 @@ class CiscoSerialPlugin(IDiagnosticPlugin):
                 except Exception:
                     is_privileged = probe.is_privileged
 
-            if not is_privileged and not skip_enable and hasattr(conn, "enable"):
-                try:
-                    conn.enable()
+            if not is_privileged and not skip_enable:
+                en_ok, en_reason = self._try_enter_enable_mode(
+                    conn=conn,
+                    enable_secret=creds.get("enable_secret", ""),
+                )
+                if en_ok:
                     is_privileged = True
-                except (ValueError, _NetmikoAuthError, _NetmikoTimeoutError) as en_ex:
-                    logger.info(f"Switch requiere clave enable o rechazo enable ({en_ex}).")
-                    if not creds.get("enable_secret"):
-                        return DiagnosticResult(
-                            plugin_name=self.name,
-                            status=DiagnosticStatus.WARNING,
-                            overall_status=Severity.INFO,
-                            summary="Clave enable opcional",
-                            details=["Switch en modo lectura (>).", "Ingrese enable o Enter."],
-                            metadata={
-                                "auth_required": True,
-                                "auth_stage": "enable",
-                                "probe": self._build_probe_dict(probe),
-                                "profile_id": profile_id,
-                                "category": norm_cat,
-                            },
-                        )
+                elif en_reason == "need_secret":
+                    logger.info("Switch solicita clave enable (modo bajo demanda).")
+                    return DiagnosticResult(
+                        plugin_name=self.name,
+                        status=DiagnosticStatus.WARNING,
+                        overall_status=Severity.INFO,
+                        summary="Clave enable opcional",
+                        details=["Switch en modo lectura (>).", "Ingrese enable o Enter."],
+                        metadata={
+                            "auth_required": True,
+                            "auth_stage": "enable",
+                            "probe": self._build_probe_dict(probe),
+                            "profile_id": profile_id,
+                            "category": norm_cat,
+                        },
+                    )
+                elif en_reason == "bad_secret":
+                    logger.warning("Clave enable rechazada por el switch; solicitando reintento.")
+                    return DiagnosticResult(
+                        plugin_name=self.name,
+                        status=DiagnosticStatus.WARNING,
+                        overall_status=Severity.WARNING,
+                        summary="Enable incorrecta",
+                        details=["Clave enable rechazada.", "Reintente o Enter para '>'."],
+                        metadata={
+                            "auth_required": True,
+                            "auth_stage": "enable",
+                            "auth_error": "Enable incorrecta",
+                            "probe": self._build_probe_dict(probe),
+                            "profile_id": profile_id,
+                            "category": norm_cat,
+                        },
+                    )
+                else:
                     is_privileged = False
 
             # Fase 3a: Si no se conoció marca pasivamente, sondear con comandos seguros
@@ -1191,7 +1303,8 @@ class CiscoSerialPlugin(IDiagnosticPlugin):
                     "auth_failed": True,
                 },
             )
-        except (_NetmikoTimeoutError, TimeoutError):
+        except (_NetmikoTimeoutError, _NetmikoReadTimeout, TimeoutError) as to_ex:
+            logger.warning(f"Timeout en sesion serial con switch: {to_ex}")
             return DiagnosticResult(
                 plugin_name=self.name,
                 status=DiagnosticStatus.FAILED,

@@ -265,6 +265,117 @@ class TestSwitchSerialEndToEnd(unittest.TestCase):
         self.assertEqual(r_fail.status, DiagnosticStatus.FAILED)
         self.assertEqual(r_fail.summary, "AUTH FALLIDA")
 
+    def test_fast_enable_probe_handles_need_secret_bad_secret_and_ok(self) -> None:
+        mock_out = get_mock_cisco_2960s_outputs()
+        cmd_map = {
+            "show version": mock_out["version"],
+            "show env all": mock_out["env"],
+            "show processes cpu | include CPU": mock_out["cpu"],
+            "show processes memory | include Processor Pool": mock_out["memory"],
+            "show power inline": mock_out["poe"],
+            "show interfaces status": mock_out["interfaces_status"],
+            "show ip interface brief": mock_out["ip_int_brief"],
+            "show interfaces counters errors": mock_out["interface_errors"],
+            "show interfaces status err-disabled": mock_out["err_disabled"],
+            "show vlan brief": mock_out["vlans"],
+            "show spanning-tree summary": mock_out["stp"],
+            "show cdp neighbors": mock_out["cdp"],
+            "show logging": mock_out["logging"],
+        }
+
+        class _ChannelSwitchConn:
+            def __init__(self, expected_secret: str):
+                self.expected_secret = expected_secret
+                self.written = []
+                self.disconnected = False
+                self._awaiting_secret = False
+                self._in_enable = False
+                self.sent = []
+
+            def check_enable_mode(self) -> bool:
+                return self._in_enable
+
+            def clear_buffer(self) -> None:
+                pass
+
+            def set_base_prompt(self) -> str:
+                return "SW-CORE#" if self._in_enable else "SW-CORE>"
+
+            def write_channel(self, data: str) -> None:
+                self.written.append(data)
+                if data.strip() == "enable":
+                    self._awaiting_secret = True
+                elif "\x03" in data:
+                    self._awaiting_secret = False
+                elif self._awaiting_secret:
+                    if data.strip() == self.expected_secret:
+                        self._in_enable = True
+                    self._awaiting_secret = False
+
+            def read_until_pattern(self, pattern: str = "", read_timeout: float = 3.0) -> str:
+                if self._in_enable:
+                    return "\r\nSW-CORE#"
+                if self._awaiting_secret:
+                    return "enable\r\nPassword: "
+                return "\r\nPassword: "
+
+            def send_command(self, cmd: str, **kwargs) -> str:
+                self.sent.append(cmd)
+                return cmd_map.get(cmd, "")
+
+            def disconnect(self) -> None:
+                self.disconnected = True
+
+        probe_hint = {
+            "device": "/dev/ttyACM0",
+            "port_kind": "USB_DIRECT",
+            "baudrate": 9600,
+            "prompt_state": ConsolePromptState.USER_EXEC.value,
+            "banner_text": "Cisco Catalyst 2960-S",
+            "prompt_line": "SW-CORE>",
+            "detected_vendor": "cisco_ios",
+            "hostname_hint": "SW-CORE",
+            "signals": {"dsr": False, "cts": True},
+        }
+
+        # 1. Sin enable_secret -> detecta Password:, aborta con Ctrl+C y pide clave enable
+        c1 = _ChannelSwitchConn(expected_secret="enable123")
+        r1 = CiscoSerialPlugin(connection_factory=lambda **kw: c1).run(
+            category="GENERAL",
+            probe_hint=probe_hint,
+            credentials={"username": "admin", "password": "userpass"},
+        )
+        self.assertEqual(r1.status, DiagnosticStatus.WARNING)
+        self.assertTrue(r1.metadata.get("auth_required"))
+        self.assertEqual(r1.metadata.get("auth_stage"), "enable")
+        self.assertNotIn("auth_error", r1.metadata)
+        self.assertIn("\x03\r", c1.written)
+        self.assertTrue(c1.disconnected)
+
+        # 2. Clave enable incorrecta -> aborta con Ctrl+C y reabre CLAVE ENABLE con aviso
+        c2 = _ChannelSwitchConn(expected_secret="enable123")
+        r2 = CiscoSerialPlugin(connection_factory=lambda **kw: c2).run(
+            category="GENERAL",
+            probe_hint=probe_hint,
+            credentials={"username": "admin", "password": "userpass", "enable_secret": "mala"},
+        )
+        self.assertEqual(r2.status, DiagnosticStatus.WARNING)
+        self.assertTrue(r2.metadata.get("auth_required"))
+        self.assertEqual(r2.metadata.get("auth_stage"), "enable")
+        self.assertEqual(r2.metadata.get("auth_error"), "Enable incorrecta")
+        self.assertIn("\x03\r", c2.written)
+
+        # 3. Clave enable correcta (distinta a la de usuario) -> entra a '#' y ejecuta show logging
+        c3 = _ChannelSwitchConn(expected_secret="enable123")
+        r3 = CiscoSerialPlugin(connection_factory=lambda **kw: c3).run(
+            category="GENERAL",
+            probe_hint=probe_hint,
+            credentials={"username": "admin", "password": "userpass", "enable_secret": "enable123"},
+        )
+        self.assertEqual(r3.status, DiagnosticStatus.SUCCESS)
+        self.assertTrue(r3.metrics["switch_audit"]["connection"]["privileged"])
+        self.assertIn("show logging", c3.sent)
+
 
 class TestSwitchesMenuHierarchy(unittest.TestCase):
     """Valida el árbol definitivo SWITCHES -> CONSOLA SERIAL -> AUTO/MANUAL -> TIPO PROBLEMA."""

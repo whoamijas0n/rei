@@ -504,6 +504,7 @@ class REIApp:
                         profile_id=profile_id,
                         category=category,
                         existing_credentials=dict(credentials or {}),
+                        error_message=str(meta.get("auth_error") or ""),
                     )
                     return
 
@@ -550,6 +551,7 @@ class REIApp:
         profile_id: Optional[str],
         category: str,
         existing_credentials: Optional[Dict[str, str]] = None,
+        error_message: str = "",
     ) -> None:
         """Abre vistas ConsoleCredentialView encadenadas por teclado físico USB."""
         if hasattr(self.input_handler, "request_keyboard_rescan"):
@@ -606,6 +608,8 @@ class REIApp:
             return
 
         if auth_stage == "enable":
+            creds.pop("enable_secret", None)
+
             def on_enable_submit(secret: str) -> None:
                 if isinstance(self.screen_manager.current_view, ConsoleCredentialView):
                     self.screen_manager.pop_view()
@@ -620,6 +624,7 @@ class REIApp:
                     )
                 else:
                     # ENTER vacío: continuar en modo lectura (>) sin abortar el diagnóstico
+                    creds.pop("enable_secret", None)
                     self._start_switch_serial_diagnostic(
                         profile_id=profile_id,
                         category=category,
@@ -639,6 +644,8 @@ class REIApp:
                 usb_gadget_active=hid_blocking,
                 on_submit=on_enable_submit,
             )
+            if error_message:
+                enable_view.error_message = error_message
             self.screen_manager.push_view(enable_view)
             return
 
