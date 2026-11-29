@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="img/logo.png" alt="logo" width="600" height="auto" />
+<img src="img/logo.png" alt="logo" width="500" height="auto" />
 
 <h1>REI System</h1>
 
