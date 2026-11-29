@@ -8,16 +8,28 @@ selección manual desde el menú SWITCHES -> CONSOLA SERIAL.
 from typing import Dict, List, Optional, Sequence
 
 from .base import (
+    CommandExecStatus,
+    CommandExecutionRecord,
+    Finding,
+    FindingsCollector,
     ISwitchProfile,
+    SWITCH_AUDIT_SCHEMA_VERSION,
     SWITCH_MENU_CATEGORIES,
+    SerialConnectionProtocol,
     SwitchAuditOutcome,
+    SwitchCategory,
     SwitchCommand,
+    build_empty_switch_audit,
     get_switch_category_label,
     normalize_switch_category,
     sanitize_credentials_from_text,
+    truncate_command_output,
 )
 from .cisco_ios import CiscoIOSProfile, get_mock_cisco_2960s_outputs
 from .generic_serial import GenericSerialProfile
+from .hpe_aruba_cx import HPEArubaCXProfile
+from .hpe_aruba_switch import HPEArubaSwitchProfile
+from .hpe_comware import HPEComwareProfile
 from .tplink_jetstream import TPLinkJetStreamProfile
 
 
@@ -29,6 +41,9 @@ class SwitchProfileRegistry:
         default_list = profiles if profiles is not None else (
             CiscoIOSProfile(),
             TPLinkJetStreamProfile(),
+            HPEArubaCXProfile(),
+            HPEArubaSwitchProfile(),
+            HPEComwareProfile(),
             GenericSerialProfile(),
         )
         for prof in default_list:
@@ -82,18 +97,29 @@ class SwitchProfileRegistry:
 DEFAULT_SWITCH_REGISTRY = SwitchProfileRegistry()
 
 __all__ = [
+    "CommandExecStatus",
+    "CommandExecutionRecord",
+    "Finding",
+    "FindingsCollector",
     "ISwitchProfile",
+    "SWITCH_AUDIT_SCHEMA_VERSION",
     "SWITCH_MENU_CATEGORIES",
+    "SerialConnectionProtocol",
     "SwitchAuditOutcome",
+    "SwitchCategory",
     "SwitchCommand",
     "SwitchProfileRegistry",
     "DEFAULT_SWITCH_REGISTRY",
     "CiscoIOSProfile",
     "TPLinkJetStreamProfile",
+    "HPEArubaCXProfile",
+    "HPEArubaSwitchProfile",
+    "HPEComwareProfile",
     "GenericSerialProfile",
+    "build_empty_switch_audit",
     "get_mock_cisco_2960s_outputs",
     "get_switch_category_label",
     "normalize_switch_category",
     "sanitize_credentials_from_text",
+    "truncate_command_output",
 ]
-

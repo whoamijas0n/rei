@@ -376,6 +376,73 @@ class TestSwitchSerialEndToEnd(unittest.TestCase):
         self.assertTrue(r3.metrics["switch_audit"]["connection"]["privileged"])
         self.assertIn("show logging", c3.sent)
 
+    def test_all_phase1_categories_end_to_end_ai_and_html(self) -> None:
+        web_server = REIWebServer(port=0)
+        plugin = CiscoSerialPlugin(web_server=web_server)
+        analyzer = GeminiDiagnosticAnalyzer(api_key=None)
+
+        expectations = (
+            ("VLANS_TRUNKS", "CRIT", "Trunks y Segmentación VLAN", "Native VLAN mismatch"),
+            ("MAC_TABLE", "CRIT", "Tabla MAC y Port-Security", "MAC flapping"),
+            ("STP", "CRIT", "Spanning Tree y Bucles L2", "inconsistente"),
+            ("INTERFACES", "CRIT", "EtherChannel / LACP y Óptica SFP", "Optica SFP"),
+            ("POE", "CRIT", "Sobreconsumo PoE Police", "overdrawn"),
+            ("DHCP_L3", "CRIT", "DHCP Snooping, DAI y Gestión L3", "sin ningun puerto trusted"),
+        )
+        for cat_key, expected_sev, html_marker, ai_marker in expectations:
+            with self.subTest(category=cat_key):
+                res = plugin.run(profile_id=None, category=cat_key)
+                self.assertEqual(res.status, DiagnosticStatus.SUCCESS)
+                self.assertEqual(res.metadata["category"], cat_key)
+                self.assertEqual(res.metadata["support_level"], "full")
+
+                report_id = res.metadata["report_id"]
+                stored = web_server.get_report(report_id)
+                self.assertIsNotNone(stored)
+                self.assertEqual(stored.switch_audit["schema_version"], 2)
+
+                ai_res = analyzer.analyze_diagnostic(
+                    {
+                        "device_kind": "SWITCH",
+                        "os_type": stored.os_type,
+                        "category": stored.category,
+                        "hostname": stored.hostname,
+                        "switch_audit": stored.switch_audit,
+                    }
+                )
+                self.assertEqual(ai_res["overall_status"], expected_sev)
+                self.assertTrue(
+                    any(ai_marker.lower() in c.lower() for c in ai_res["root_causes"]),
+                    f"Esperaba '{ai_marker}' en {ai_res['root_causes']}",
+                )
+                web_server.attach_ai_analysis(report_id, ai_res, overall_status=ai_res["overall_status"])
+
+                html = render_report_html(web_server.get_report(report_id))
+                self.assertIn(html_marker, html)
+                self.assertIn("SW-2960S-POE", html)
+
+    def test_partial_and_fallback_profiles_include_raw_excerpt_for_gemini(self) -> None:
+        web_server = REIWebServer(port=0)
+        plugin = CiscoSerialPlugin(web_server=web_server)
+        analyzer = GeminiDiagnosticAnalyzer(api_key=None)
+
+        # TP-Link -> support_level=partial -> prompt incluye raw_excerpt y HTML muestra badge
+        res_tp = plugin.run(profile_id="tplink_jetstream", category="MAC_TABLE")
+        self.assertEqual(res_tp.status, DiagnosticStatus.SUCCESS)
+        self.assertEqual(res_tp.metadata["support_level"], "partial")
+        stored_tp = web_server.get_report(res_tp.metadata["report_id"])
+        prompt_tp = analyzer._build_switch_analysis_prompt({"hostname": stored_tp.hostname}, stored_tp.switch_audit)
+        self.assertIn('"raw_excerpt":', prompt_tp)
+        self.assertIn("TABLA MAC Y PORT-SECURITY", prompt_tp)
+        html_tp = render_report_html(stored_tp)
+        self.assertIn("Soporte parcial", html_tp)
+
+        # Cisco GENERAL -> support_level=full -> no inyecta raw_excerpt en la telemetria JSON
+        res_ci = plugin.run(profile_id="cisco_ios", category="GENERAL")
+        stored_ci = web_server.get_report(res_ci.metadata["report_id"])
+        prompt_ci = analyzer._build_switch_analysis_prompt({"hostname": stored_ci.hostname}, stored_ci.switch_audit)
+        self.assertNotIn('"raw_excerpt":', prompt_ci)
+
 
 class TestSwitchesMenuHierarchy(unittest.TestCase):
     """Valida el árbol definitivo SWITCHES -> CONSOLA SERIAL -> AUTO/MANUAL -> TIPO PROBLEMA."""
@@ -401,20 +468,33 @@ class TestSwitchesMenuHierarchy(unittest.TestCase):
                 serial_titles = [c.title for c in serial_deck.cards]
                 self.assertEqual(serial_titles, ["AUTO-DETECTAR", "PERFIL MANUAL"])
 
-                # AUTO-DETECTAR -> TIPO PROBLEMA -> PROBLEMAS GENERALES
+                expected_cats = [
+                    "PROBLEMAS GENERALES",
+                    "VLANS Y TRUNKS",
+                    "TABLA MAC / SEG.",
+                    "BUCLES Y STP",
+                    "PUERTOS Y ENLACES",
+                    "POE Y ENERGIA",
+                    "DHCP, ARP Y L3",
+                ]
+
+                # AUTO-DETECTAR -> TIPO PROBLEMA -> 7 categorías (Fase 1 + Fase 2)
                 cat_deck = serial_deck.cards[0].submenu
                 self.assertEqual(cat_deck.title, "TIPO PROBLEMA")
-                self.assertEqual([c.title for c in cat_deck.cards], ["PROBLEMAS GENERALES"])
+                self.assertEqual([c.title for c in cat_deck.cards], expected_cats)
 
-                # PERFIL MANUAL -> CISCO IOS / XE -> TIPO PROBLEMA -> PROBLEMAS GENERALES
+                # PERFIL MANUAL -> CISCO / TP-LINK / HPE (3 familias) / GENERICO -> TIPO PROBLEMA (Opción A)
                 manual_deck = serial_deck.cards[1].submenu
                 manual_titles = [c.title for c in manual_deck.cards]
                 self.assertIn("CISCO IOS / XE", manual_titles)
                 self.assertIn("TP-LINK", manual_titles)
+                self.assertIn("HPE ARUBA-CX", manual_titles)
+                self.assertIn("HPE ARUBA-OS", manual_titles)
+                self.assertIn("HPE COMWARE", manual_titles)
                 self.assertIn("GENERICO", manual_titles)
-                cisco_cat = manual_deck.cards[0].submenu
-                self.assertEqual(cisco_cat.title, "TIPO PROBLEMA")
-                self.assertEqual([c.title for c in cisco_cat.cards], ["PROBLEMAS GENERALES"])
+                for card in manual_deck.cards:
+                    self.assertEqual(card.submenu.title, "TIPO PROBLEMA")
+                    self.assertEqual([c.title for c in card.submenu.cards], expected_cats)
 
                 # Guardia USB HID bloqueando puerto host
                 app._is_usb_gadget_blocking_host = lambda: True  # type: ignore

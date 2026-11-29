@@ -302,8 +302,9 @@ def _extract_section_dict(report: Any, attr_name: str, *telemetry_keys: str) -> 
 
 
 def _build_switch_vitals(switch_audit: Dict[str, Any]) -> List[str]:
-    """Construye hasta 4 indicadores vitales para informes de switches gestionables."""
+    """Construye hasta 4 indicadores vitales adaptados a la categoría del switch."""
     tiles: List[str] = []
+    category = str(switch_audit.get("category") or "GENERAL").upper()
     ifaces = switch_audit.get("interfaces", {}) if isinstance(switch_audit.get("interfaces"), dict) else {}
     counts = ifaces.get("counts", {}) if isinstance(ifaces.get("counts"), dict) else {}
     err_dis = ifaces.get("err_disabled", []) if isinstance(ifaces.get("err_disabled"), list) else []
@@ -311,6 +312,184 @@ def _build_switch_vitals(switch_audit: Dict[str, Any]) -> List[str]:
     health = switch_audit.get("health", {}) if isinstance(switch_audit.get("health"), dict) else {}
     cpu = health.get("cpu", {}) if isinstance(health.get("cpu"), dict) else {}
     env = health.get("environment", {}) if isinstance(health.get("environment"), dict) else {}
+    switching = switch_audit.get("switching", {}) if isinstance(switch_audit.get("switching"), dict) else {}
+    vlans = switching.get("vlans", {}) if isinstance(switching.get("vlans"), dict) else {}
+    trunks = switching.get("trunks", {}) if isinstance(switching.get("trunks"), dict) else {}
+    mac_tbl = switching.get("mac_table", {}) if isinstance(switching.get("mac_table"), dict) else {}
+    l2_sec = switching.get("l2_security", {}) if isinstance(switching.get("l2_security"), dict) else {}
+    psec = l2_sec.get("port_security", {}) if isinstance(l2_sec.get("port_security"), dict) else {}
+    stp = switching.get("stp", {}) if isinstance(switching.get("stp"), dict) else {}
+
+    # Vitales específicos de categoría (Fase 1: VLANS_TRUNKS, MAC_TABLE, STP)
+    if category == "VLANS_TRUNKS":
+        susp = vlans.get("suspended_vlans", []) if isinstance(vlans.get("suspended_vlans"), list) else []
+        v_tone = "warn" if susp else "ok"
+        v_badge = _pill(f"{len(susp)} susp.", "warn") if susp else _pill("Activas", "ok")
+        tiles.append(
+            '<div class="vital-tile">'
+            f'<div class="vital-head"><span class="vital-label">{svg_icon("layers", 15)} VLANs</span>{v_badge}</div>'
+            f'<div class="vital-primary"><span class="vital-score tone-{v_tone}">{_esc(vlans.get("count", 0))}</span> <span class="vital-unit">definidas</span></div>'
+            f'<div class="vital-sub">{_esc(f"{len(trunks.get('vlan1_active_ports', []))} puertos activos en VLAN 1")}</div>'
+            "</div>"
+        )
+        trk_cnt = trunks.get("count", 0)
+        nm_ev = trunks.get("native_mismatch_events", []) if isinstance(trunks.get("native_mismatch_events"), list) else []
+        miss_trk = trunks.get("missing_on_trunks", []) if isinstance(trunks.get("missing_on_trunks"), list) else []
+        t_tone = "crit" if nm_ev else ("warn" if miss_trk else "ok")
+        t_badge = (
+            _pill("Native Mismatch", "crit")
+            if nm_ev
+            else (_pill(f"{len(miss_trk)} faltantes", "warn") if miss_trk else _pill("Consistente", "ok"))
+        )
+        natives_txt = ", ".join(str(n) for n in trunks.get("native_vlans", [])) or "N/D"
+        tiles.append(
+            '<div class="vital-tile">'
+            f'<div class="vital-head"><span class="vital-label">{svg_icon("globe", 15)} Trunks</span>{t_badge}</div>'
+            f'<div class="vital-primary"><span class="vital-score tone-{t_tone}">{_esc(trk_cnt)}</span> <span class="vital-unit">enlaces</span></div>'
+            f'<div class="vital-sub">{_esc(f"VLAN Nativa: {natives_txt}")}</div>'
+            "</div>"
+        )
+
+    if category == "MAC_TABLE":
+        total_macs = mac_tbl.get("total_macs", 0)
+        flaps = mac_tbl.get("macflap_events", []) if isinstance(mac_tbl.get("macflap_events"), list) else []
+        dups = mac_tbl.get("duplicate_macs", []) if isinstance(mac_tbl.get("duplicate_macs"), list) else []
+        multi = mac_tbl.get("multi_mac_access_ports", []) if isinstance(mac_tbl.get("multi_mac_access_ports"), list) else []
+        m_tone = "crit" if (flaps or dups) else ("warn" if multi else "ok")
+        m_badge = (
+            _pill("MAC Flap", "crit")
+            if (flaps or dups)
+            else (_pill(f"{len(multi)} multi-MAC", "warn") if multi else _pill("Estable", "ok"))
+        )
+        cap_txt = (
+            f"Uso CAM: {mac_tbl.get('usage_pct')}% ({total_macs}/{mac_tbl.get('capacity')})"
+            if mac_tbl.get("capacity")
+            else f"{mac_tbl.get('entries_parsed', 0)} entradas analizadas"
+        )
+        tiles.append(
+            '<div class="vital-tile">'
+            f'<div class="vital-head"><span class="vital-label">{svg_icon("layers", 15)} Tabla MAC</span>{m_badge}</div>'
+            f'<div class="vital-primary"><span class="vital-score tone-{m_tone}">{_esc(total_macs)}</span> <span class="vital-unit">MACs</span></div>'
+            f'<div class="vital-sub">{_esc(cap_txt)}</div>'
+            "</div>"
+        )
+        viol_ports = psec.get("violation_ports", []) if isinstance(psec.get("violation_ports"), list) else []
+        tot_viol = int(psec.get("total_violations", 0) or 0)
+        p_tone = "crit" if viol_ports else "ok"
+        p_badge = _pill(f"{len(viol_ports)} puertos", "crit") if viol_ports else _pill("Sin violaciones", "ok")
+        tiles.append(
+            '<div class="vital-tile">'
+            f'<div class="vital-head"><span class="vital-label">{svg_icon("shield", 15)} Port-Security</span>{p_badge}</div>'
+            f'<div class="vital-primary"><span class="vital-score tone-{p_tone}">{_esc(tot_viol)}</span> <span class="vital-unit">violaciones</span></div>'
+            f'<div class="vital-sub">{_esc(f"{len(psec.get('secured_ports', []))} puertos asegurados")}</div>'
+            "</div>"
+        )
+
+    if category == "STP":
+        inc_ports = stp.get("inconsistent_ports", []) if isinstance(stp.get("inconsistent_ports"), list) else []
+        tcn = stp.get("tcn", {}) if isinstance(stp.get("tcn"), dict) else {}
+        unstable = tcn.get("unstable_vlans", []) if isinstance(tcn.get("unstable_vlans"), list) else []
+        s_tone = "crit" if (inc_ports or err_dis) else ("warn" if unstable else "ok")
+        s_badge = (
+            _pill(f"{len(inc_ports)} incons.", "crit")
+            if inc_ports
+            else (_pill(f"{len(unstable)} TCN!", "warn") if unstable else _pill("Convergente", "ok"))
+        )
+        tiles.append(
+            '<div class="vital-tile">'
+            f'<div class="vital-head"><span class="vital-label">{svg_icon("layers", 15)} Spanning Tree</span>{s_badge}</div>'
+            f'<div class="vital-primary"><span class="vital-score tone-{s_tone}">{_esc(stp.get("mode") or "N/D")}</span></div>'
+            f'<div class="vital-sub">{_esc(f"Fwd: {stp.get('forwarding', 0)} — Blk: {stp.get('blocking', 0)}")}</div>'
+            "</div>"
+        )
+        t_tone = "warn" if unstable else "ok"
+        recent_age = tcn.get("most_recent_change") or "Sin cambios"
+        tiles.append(
+            '<div class="vital-tile">'
+            f'<div class="vital-head"><span class="vital-label">{svg_icon("diagnosis", 15)} Cambios TCN</span>'
+            f'{_pill("Inestable", "warn") if unstable else _pill("Normal", "ok")}</div>'
+            f'<div class="vital-primary"><span class="vital-score tone-{t_tone}">{_esc(tcn.get("max_topology_changes", 0))}</span> <span class="vital-unit">máx</span></div>'
+            f'<div class="vital-sub">{_esc(f"Último cambio: {recent_age}")}</div>'
+            "</div>"
+        )
+
+    if category == "INTERFACES":
+        lag_list = ifaces.get("lag", []) if isinstance(ifaces.get("lag"), list) else []
+        deg_lag = [ch for ch in lag_list if isinstance(ch, dict) and ch.get("degraded")]
+        lag_tone = "crit" if any(ch.get("status") != "up" for ch in deg_lag) else ("warn" if deg_lag else "ok")
+        lag_badge = _pill(f"{len(deg_lag)} degrad.", lag_tone) if deg_lag else _pill("Nominal", "ok")
+        tiles.append(
+            '<div class="vital-tile">'
+            f'<div class="vital-head"><span class="vital-label">{svg_icon("globe", 15)} EtherChannel</span>{lag_badge}</div>'
+            f'<div class="vital-primary"><span class="vital-score tone-{lag_tone}">{_esc(len(lag_list))}</span> <span class="vital-unit">grupos</span></div>'
+            f'<div class="vital-sub">{_esc(f"{len(deg_lag)} degradado(s)" if lag_list else "Sin grupos LAG configurados")}</div>'
+            "</div>"
+        )
+        sfps = ifaces.get("transceivers", []) if isinstance(ifaces.get("transceivers"), list) else []
+        sfp_crit = sum(1 for t in sfps if isinstance(t, dict) and t.get("status") == "CRIT")
+        sfp_warn = sum(1 for t in sfps if isinstance(t, dict) and t.get("status") == "WARN")
+        sfp_tone = "crit" if sfp_crit else ("warn" if sfp_warn else "ok")
+        sfp_badge = (
+            _pill(f"{sfp_crit + sfp_warn} alerta", sfp_tone)
+            if (sfp_crit or sfp_warn)
+            else _pill("Óptica OK", "ok")
+        )
+        tiles.append(
+            '<div class="vital-tile">'
+            f'<div class="vital-head"><span class="vital-label">{svg_icon("diagnosis", 15)} Óptica SFP</span>{sfp_badge}</div>'
+            f'<div class="vital-primary"><span class="vital-score tone-{sfp_tone}">{_esc(len(sfps))}</span> <span class="vital-unit">módulos</span></div>'
+            f'<div class="vital-sub">{_esc(f"{sfp_crit} críticos · {sfp_warn} advertencias")}</div>'
+            "</div>"
+        )
+
+    if category == "POE":
+        poe_police = poe.get("police", {}) if isinstance(poe.get("police"), dict) else {}
+        overdrawn = poe_police.get("overdrawn_ports", []) if isinstance(poe_police.get("overdrawn_ports"), list) else []
+        faulty_n = len(poe.get("faulty_ports", [])) if isinstance(poe.get("faulty_ports"), list) else 0
+        total_bad = faulty_n + len(overdrawn)
+        p_tone = "crit" if total_bad else "ok"
+        p_badge = _pill("Falla PoE", "crit") if total_bad else _pill("Sin fallas", "ok")
+        tiles.append(
+            '<div class="vital-tile">'
+            f'<div class="vital-head"><span class="vital-label">{svg_icon("shield", 15)} Fallas PoE</span>{p_badge}</div>'
+            f'<div class="vital-primary"><span class="vital-score tone-{p_tone}">{_esc(total_bad)}</span> <span class="vital-unit">puertos</span></div>'
+            f'<div class="vital-sub">{_esc(f"Faulty: {faulty_n} — Overdrawn: {len(overdrawn)}")}</div>'
+            "</div>"
+        )
+
+    if category == "DHCP_L3":
+        l3 = switch_audit.get("l3", {}) if isinstance(switch_audit.get("l3"), dict) else {}
+        snoop = l2_sec.get("dhcp_snooping", {}) if isinstance(l2_sec.get("dhcp_snooping"), dict) else {}
+        dai = l2_sec.get("dai", {}) if isinstance(l2_sec.get("dai"), dict) else {}
+        arp = l3.get("arp", {}) if isinstance(l3.get("arp"), dict) else {}
+        snoop_on = bool(snoop.get("enabled"))
+        trust_list = snoop.get("trusted_ports", []) if isinstance(snoop.get("trusted_ports"), list) else []
+        snoop_drops = int((snoop.get("stats", {}) if isinstance(snoop.get("stats"), dict) else {}).get("dropped", 0) or 0)
+        no_trust_crit = snoop_on and bool(snoop.get("operational_vlans") or snoop.get("configured_vlans")) and not trust_list
+        sn_tone = "crit" if no_trust_crit else ("warn" if snoop_drops > 0 else "ok")
+        sn_badge = (
+            _pill("Sin Trusted!", "crit")
+            if no_trust_crit
+            else (_pill(f"{snoop_drops} drops", "warn") if snoop_drops > 0 else _pill("Activo" if snoop_on else "Inactivo", "ok"))
+        )
+        tiles.append(
+            '<div class="vital-tile">'
+            f'<div class="vital-head"><span class="vital-label">{svg_icon("shield", 15)} DHCP Snooping</span>{sn_badge}</div>'
+            f'<div class="vital-primary"><span class="vital-score tone-{sn_tone}">{"ON" if snoop_on else "OFF"}</span></div>'
+            f'<div class="vital-sub">{_esc(f"{len(trust_list)} puerto(s) trusted · {snoop_drops} drops")}</div>'
+            "</div>"
+        )
+        dai_drops = int(dai.get("total_dropped", 0) or 0)
+        arp_tot = int(arp.get("total_entries", 0) or 0)
+        dai_tone = "warn" if dai_drops > 0 else "ok"
+        dai_badge = _pill(f"{dai_drops} DAI drops", "warn") if dai_drops > 0 else _pill("Sin drops", "ok")
+        tiles.append(
+            '<div class="vital-tile">'
+            f'<div class="vital-head"><span class="vital-label">{svg_icon("globe", 15)} ARP / DAI</span>{dai_badge}</div>'
+            f'<div class="vital-primary"><span class="vital-score tone-{dai_tone}">{_esc(arp_tot)}</span> <span class="vital-unit">ARP</span></div>'
+            f'<div class="vital-sub">{_esc(f"Gateway: {l3.get('default_gateway') or 'Sin configurar'}")}</div>'
+            "</div>"
+        )
 
     # 1. Puertos activos / err-disabled
     total_ports = counts.get("total")
@@ -318,11 +497,13 @@ def _build_switch_vitals(switch_audit: Dict[str, Any]) -> List[str]:
     if total_ports is not None and conn_ports is not None:
         tone = "crit" if err_dis else "ok"
         badge = _pill(f"{len(err_dis)} err-disabled", "crit") if err_dis else _pill("Sin bloqueos", "ok")
+        notconn = counts.get("notconnect", 0)
+        disabled = counts.get("disabled", 0)
         tiles.append(
             '<div class="vital-tile">'
             f'<div class="vital-head"><span class="vital-label">{svg_icon("layers", 15)} Puertos</span>{badge}</div>'
             f'<div class="vital-primary"><span class="vital-score tone-{tone}">{_esc(conn_ports)}/{_esc(total_ports)}</span> <span class="vital-unit">activos</span></div>'
-            f'<div class="vital-sub">{_esc(f"{counts.get("notconnect", 0)} libres — {counts.get("disabled", 0)} apagados")}</div>'
+            f'<div class="vital-sub">{_esc(f"{notconn} libres — {disabled} apagados")}</div>'
             "</div>"
         )
 
@@ -1343,6 +1524,11 @@ def _render_switch_section(switch_audit: Dict[str, Any]) -> str:
     if not isinstance(switch_audit, dict) or not switch_audit:
         return ""
 
+    category = str(switch_audit.get("category") or "GENERAL").upper()
+    category_label = str(switch_audit.get("category_label") or "PROBLEMAS GENERALES")
+    support_level = str(switch_audit.get("support_level") or "full").lower()
+    support_notice = str(switch_audit.get("support_notice") or "").strip()
+
     ident = switch_audit.get("identity", {}) if isinstance(switch_audit.get("identity"), dict) else {}
     conn = switch_audit.get("connection", {}) if isinstance(switch_audit.get("connection"), dict) else {}
     health = switch_audit.get("health", {}) if isinstance(switch_audit.get("health"), dict) else {}
@@ -1353,6 +1539,7 @@ def _render_switch_section(switch_audit: Dict[str, Any]) -> str:
     ifaces = switch_audit.get("interfaces", {}) if isinstance(switch_audit.get("interfaces"), dict) else {}
     switching = switch_audit.get("switching", {}) if isinstance(switch_audit.get("switching"), dict) else {}
     logs = switch_audit.get("logging", {}) if isinstance(switch_audit.get("logging"), dict) else {}
+    cmd_meta = switch_audit.get("command_meta", {}) if isinstance(switch_audit.get("command_meta"), dict) else {}
     raw_cmds = switch_audit.get("raw_commands", {}) if isinstance(switch_audit.get("raw_commands"), dict) else {}
 
     priv_pill = (
@@ -1360,10 +1547,17 @@ def _render_switch_section(switch_audit: Dict[str, Any]) -> str:
         if conn.get("privileged")
         else _pill("Solo lectura (>)", "warn", "warn")
     )
+    support_pill = ""
+    if support_level == "partial":
+        support_pill = f" {_pill('Soporte parcial', 'info')}"
+    elif support_level == "fallback":
+        support_pill = f" {_pill('Modo genérico', 'warn')}"
+
     conn_desc = f"{conn.get('port', '/dev/ttyUSB0')} @ {conn.get('baudrate', 9600)} bps"
 
     identity_rows = [
-        _kv_row("Fabricante / Perfil", f"<strong>{_esc(switch_audit.get('vendor_name') or 'Switch')}</strong>"),
+        _kv_row("Fabricante / Perfil", f"<strong>{_esc(switch_audit.get('vendor_name') or 'Switch')}</strong>{support_pill}"),
+        _kv_row("Diagnóstico", f"<strong>{_esc(category_label)}</strong>"),
         _kv_row("Modelo", f"<strong>{_esc(ident.get('model') or 'No reportado')}</strong>"),
         _kv_row("Número de serie", _copy_code(ident.get("serial_number"))),
         _kv_row("Versión SO", _copy_code(ident.get("os_version"))),
@@ -1374,124 +1568,487 @@ def _render_switch_section(switch_audit: Dict[str, Any]) -> str:
     if ident.get("reload_reason"):
         identity_rows.append(_kv_row("Último reinicio", _esc(ident["reload_reason"])))
 
-    # Panel 1: Puertos err-disabled, errores CRC/FCS y uplinks 10G
+    notice_html = ""
+    if support_notice:
+        notice_html = (
+            f'<div class="clean-state" style="margin-top:0.75rem">'
+            f'{svg_icon("info", 16)} <span>{_esc(support_notice)}</span></div>'
+        )
+
+    subpanels: List[str] = []
+
+    # --- Subpanel condicional: VLANS Y TRUNKS ---
+    vlans = switching.get("vlans", {}) if isinstance(switching.get("vlans"), dict) else {}
+    trunks = switching.get("trunks", {}) if isinstance(switching.get("trunks"), dict) else {}
+    if category == "VLANS_TRUNKS" or trunks.get("trunks") or trunks.get("missing_on_trunks"):
+        trk_blocks: List[str] = []
+        nm_events = trunks.get("native_mismatch_events", []) if isinstance(trunks.get("native_mismatch_events"), list) else []
+        if nm_events:
+            trk_blocks.append(
+                '<ul class="alert-list"><li class="alert-item">'
+                f'<div class="alert-item-head">{_pill("NATIVE VLAN MISMATCH", "crit", "crit")} '
+                f'<strong>{len(nm_events)} evento(s) en syslog</strong></div>'
+                f'<div class="alert-item-reason"><code>{_esc(nm_events[0])}</code></div>'
+                "</li></ul>"
+            )
+        suspended = vlans.get("suspended_vlans", []) if isinstance(vlans.get("suspended_vlans"), list) else []
+        if suspended:
+            s_txt = ", ".join(f"VLAN {v.get('id')} ({v.get('name')})" for v in suspended if isinstance(v, dict))
+            trk_blocks.append(f'<div class="sub-block">{_pill("VLANs suspendidas", "warn")} <span>{_esc(s_txt)}</span></div>')
+
+        miss_trk = trunks.get("missing_on_trunks", []) if isinstance(trunks.get("missing_on_trunks"), list) else []
+        if miss_trk:
+            m_items = [
+                f'<li class="entry-item"><div>{_pill("Faltante", "warn")} <strong>VLAN {_esc(m.get("vlan_id"))} ({_esc(m.get("vlan_name"))})</strong> '
+                f'<span class="muted">no permitida en: {_esc(", ".join(m.get("trunks", [])))}</span></div></li>'
+                for m in miss_trk[:8]
+                if isinstance(m, dict)
+            ]
+            trk_blocks.append(f'<div class="sub-block"><h4>VLANs ausentes en Trunks</h4><ul class="entry-list">{"".join(m_items)}</ul></div>')
+
+        trk_list = trunks.get("trunks", []) if isinstance(trunks.get("trunks"), list) else []
+        if trk_list:
+            t_items: List[str] = []
+            for t in trk_list[:10]:
+                if not isinstance(t, dict):
+                    continue
+                nat_lbl = f"Nativa {t.get('native_vlan', '?')}"
+                t_items.append(
+                    '<li class="entry-item">'
+                    f'<div><strong>{_esc(t.get("port"))}</strong> {_pill(nat_lbl, "info")} '
+                    f'<span class="muted">Modo: {_esc(t.get("mode"))} · {_esc(t.get("encapsulation"))}</span></div>'
+                    f'<div class="muted">Permitidas: <code>{_esc(t.get("allowed_vlans") or "N/D")}</code></div>'
+                    "</li>"
+                )
+            trk_blocks.append(f'<div class="sub-block"><h4>Enlaces Trunk detectados ({len(trk_list)})</h4><ul class="entry-list">{"".join(t_items)}</ul></div>')
+
+        v1_ports = trunks.get("vlan1_active_ports", []) if isinstance(trunks.get("vlan1_active_ports"), list) else []
+        if v1_ports:
+            trk_blocks.append(
+                f'<div class="sub-block">{_pill("VLAN 1 activa", "warn")} <code>{_esc(", ".join(str(p) for p in v1_ports[:8]))}</code></div>'
+            )
+
+        vtp = trunks.get("vtp", {}) if isinstance(trunks.get("vtp"), dict) else {}
+        if vtp:
+            vtp_txt = f"Modo: {vtp.get('mode', 'N/D')} · Dominio: {vtp.get('domain') or 'N/A'} · Rev: {vtp.get('revision', 0)}"
+            trk_blocks.append(f'<div class="sub-block"><h4>Estado VTP</h4><div class="muted">{_esc(vtp_txt)}</div></div>')
+
+        if not trk_blocks:
+            trk_blocks.append(
+                f'<div class="clean-state">{svg_icon("info", 16)} <span>Sin trunks 802.1Q estructurados capturados.</span></div>'
+            )
+
+        subpanels.append(
+            '<div class="subpanel">'
+            f'<div class="subpanel-head"><span class="subpanel-icon">{svg_icon("layers", 16)}</span><h3>Trunks y Segmentación VLAN</h3></div>'
+            f'{"".join(trk_blocks)}'
+            "</div>"
+        )
+
+    # --- Subpanel condicional: TABLA MAC Y PORT-SECURITY ---
+    mac_tbl = switching.get("mac_table", {}) if isinstance(switching.get("mac_table"), dict) else {}
+    l2_sec = switching.get("l2_security", {}) if isinstance(switching.get("l2_security"), dict) else {}
+    psec = l2_sec.get("port_security", {}) if isinstance(l2_sec.get("port_security"), dict) else {}
+    if category == "MAC_TABLE" or mac_tbl.get("total_macs") or psec.get("secured_ports"):
+        mac_blocks: List[str] = []
+        mac_rows = [
+            _kv_row("MACs aprendidas", f"<strong>{_esc(mac_tbl.get('total_macs', 0))}</strong>"),
+            _kv_row(
+                "Capacidad tabla CAM",
+                f"{_esc(mac_tbl.get('usage_pct'))}% ({_esc(mac_tbl.get('total_macs', 0))}/{_esc(mac_tbl.get('capacity'))})"
+                if mac_tbl.get("capacity")
+                else "No reportada",
+            ),
+            _kv_row("Puertos Port-Security", str(len(psec.get("secured_ports", [])))),
+            _kv_row("Violaciones Port-Sec", str(psec.get("total_violations", 0))),
+        ]
+        mac_blocks.append(f'<dl class="kv-grid">{"".join(mac_rows)}</dl>')
+
+        flaps = mac_tbl.get("macflap_events", []) if isinstance(mac_tbl.get("macflap_events"), list) else []
+        if flaps:
+            f_items = [
+                f'<li class="alert-item"><div class="alert-item-head">{_pill("MAC FLAP", "crit", "crit")} <span>Evento de flappeo L2</span></div>'
+                f'<div class="alert-item-reason"><code>{_esc(ev)}</code></div></li>'
+                for ev in flaps[:4]
+            ]
+            mac_blocks.append(f'<ul class="alert-list">{"".join(f_items)}</ul>')
+
+        dups = mac_tbl.get("duplicate_macs", []) if isinstance(mac_tbl.get("duplicate_macs"), list) else []
+        if dups:
+            d_items = [
+                f'<li class="alert-item"><div class="alert-item-head">{_pill("MAC DUPLICADA", "crit")} <code>{_esc(d.get("mac"))}</code></div>'
+                f'<div class="alert-item-reason">VLAN {_esc(d.get("vlan"))} en puertos: <code>{_esc(", ".join(d.get("ports", [])))}</code></div></li>'
+                for d in dups[:5]
+                if isinstance(d, dict)
+            ]
+            mac_blocks.append(f'<ul class="alert-list">{"".join(d_items)}</ul>')
+
+        multi_ports = mac_tbl.get("multi_mac_access_ports", []) if isinstance(mac_tbl.get("multi_mac_access_ports"), list) else []
+        if multi_ports:
+            mp_items: List[str] = []
+            for mp in multi_ports[:6]:
+                if not isinstance(mp, dict):
+                    continue
+                mp_lbl = f"{mp.get('count', 0)} MACs"
+                mp_items.append(
+                    f'<li class="entry-item"><div>{_pill(mp_lbl, "warn")} <strong>{_esc(mp.get("port"))}</strong> '
+                    f'<span class="muted">Posible mini-switch/hub en puerto access</span></div></li>'
+                )
+            mac_blocks.append(f'<div class="sub-block"><h4>Puertos access con múltiples MACs</h4><ul class="entry-list">{"".join(mp_items)}</ul></div>')
+
+        viol_ports = psec.get("violation_ports", []) if isinstance(psec.get("violation_ports"), list) else []
+        if viol_ports:
+            vp_items = [
+                f'<li class="alert-item"><div class="alert-item-head">{_pill("VIOLACION", "crit")} <strong>{_esc(vp.get("port"))}</strong></div>'
+                f'<div class="alert-item-reason">Conteo: {_esc(vp.get("violations"))} · Acción: <code>{_esc(vp.get("action"))}</code></div></li>'
+                for vp in viol_ports[:6]
+                if isinstance(vp, dict)
+            ]
+            mac_blocks.append(f'<div class="sub-block"><h4>Violaciones Port-Security</h4><ul class="alert-list">{"".join(vp_items)}</ul></div>')
+
+        subpanels.append(
+            '<div class="subpanel">'
+            f'<div class="subpanel-head"><span class="subpanel-icon">{svg_icon("shield", 16)}</span><h3>Tabla MAC y Port-Security</h3></div>'
+            f'{"".join(mac_blocks)}'
+            "</div>"
+        )
+
+    # --- Subpanel condicional: SPANNING TREE Y BUCLES ---
+    stp = switching.get("stp", {}) if isinstance(switching.get("stp"), dict) else {}
+    if category == "STP" or stp.get("inconsistent_ports") or stp.get("roots"):
+        stp_blocks: List[str] = []
+        tcn = stp.get("tcn", {}) if isinstance(stp.get("tcn"), dict) else {}
+        stp_rows = [
+            _kv_row("Modo STP", _esc(stp.get("mode") or "N/D")),
+            _kv_row("Puertos Fwd / Blk", f"{_esc(stp.get('forwarding', 0))} / {_esc(stp.get('blocking', 0))}"),
+            _kv_row("Cambios TCN máx.", str(tcn.get("max_topology_changes", 0))),
+            _kv_row("Último cambio TCN", _esc(tcn.get("most_recent_change") or "Sin registro")),
+        ]
+        stp_blocks.append(f'<dl class="kv-grid">{"".join(stp_rows)}</dl>')
+
+        inc_ports = stp.get("inconsistent_ports", []) if isinstance(stp.get("inconsistent_ports"), list) else []
+        if inc_ports:
+            i_items = [
+                f'<li class="alert-item"><div class="alert-item-head">{_pill("INCONSISTENTE", "crit", "crit")} <strong>{_esc(ip.get("port"))}</strong></div>'
+                f'<div class="alert-item-reason">{_esc(ip.get("vlan"))} — <code>{_esc(ip.get("reason"))}</code></div></li>'
+                for ip in inc_ports[:8]
+                if isinstance(ip, dict)
+            ]
+            stp_blocks.append(f'<ul class="alert-list">{"".join(i_items)}</ul>')
+
+        unstable = tcn.get("unstable_vlans", []) if isinstance(tcn.get("unstable_vlans"), list) else []
+        if unstable:
+            u_items: List[str] = []
+            for u in unstable[:6]:
+                if not isinstance(u, dict):
+                    continue
+                tcn_lbl = f"{u.get('topology_changes', 0)} TCN"
+                u_items.append(
+                    f'<li class="entry-item"><div>{_pill(tcn_lbl, "warn")} <strong>{_esc(u.get("vlan"))}</strong> '
+                    f'<span class="muted">Último hace {_esc(u.get("last_change"))} desde <code>{_esc(u.get("last_change_from") or "N/D")}</code></span></div></li>'
+                )
+            stp_blocks.append(f'<div class="sub-block"><h4>VLANs con inestabilidad TCN</h4><ul class="entry-list">{"".join(u_items)}</ul></div>')
+
+        roots = stp.get("roots", []) if isinstance(stp.get("roots"), list) else []
+        if roots:
+            r_items: List[str] = []
+            for r in roots[:8]:
+                if not isinstance(r, dict):
+                    continue
+                port_lbl = f"Port {r.get('root_port', 'N/D')}"
+                role_pill = _pill("ROOT LOCAL", "info") if r.get("is_local_root") else _pill(port_lbl, "ok")
+                r_items.append(
+                    f'<li class="entry-item"><div><strong>{_esc(r.get("vlan"))}</strong> {role_pill} '
+                    f'<span class="muted">ID: <code>{_esc(r.get("priority"))}/{_esc(r.get("root_mac"))}</code> · Costo: {_esc(r.get("cost"))}</span></div></li>'
+                )
+            stp_blocks.append(f'<div class="sub-block"><h4>Root Bridge por VLAN</h4><ul class="entry-list">{"".join(r_items)}</ul></div>')
+
+        subpanels.append(
+            '<div class="subpanel">'
+            f'<div class="subpanel-head"><span class="subpanel-icon">{svg_icon("diagnosis", 16)}</span><h3>Spanning Tree y Bucles L2</h3></div>'
+            f'{"".join(stp_blocks)}'
+            "</div>"
+        )
+
+    # Panel base 1: Puertos err-disabled, errores CRC/FCS y uplinks 10G
     err_dis = ifaces.get("err_disabled", []) if isinstance(ifaces.get("err_disabled"), list) else []
     err_counters = ifaces.get("error_counters", []) if isinstance(ifaces.get("error_counters"), list) else []
     uplinks = ifaces.get("uplinks_10g", []) if isinstance(ifaces.get("uplinks_10g"), list) else []
     hd_ports = ifaces.get("half_duplex_ports", []) if isinstance(ifaces.get("half_duplex_ports"), list) else []
 
-    iface_blocks: List[str] = []
-    if err_dis:
-        items = [
-            '<li class="alert-item">'
-            f'<div class="alert-item-head">{_pill("ERR-DISABLED", "crit", "crit")} '
-            f'<strong>{_esc(e.get("port"))}</strong></div>'
-            f'<div class="alert-item-reason">Motivo: <code>{_esc(e.get("reason"))}</code></div>'
-            "</li>"
-            for e in err_dis
-            if isinstance(e, dict)
-        ]
-        iface_blocks.append(f'<ul class="alert-list">{"".join(items)}</ul>')
-    else:
-        iface_blocks.append(
-            f'<div class="clean-state">{svg_icon("check", 16)} <span>Sin puertos bloqueados en estado err-disabled.</span></div>'
+    if category == "GENERAL" or err_dis or err_counters or uplinks or hd_ports:
+        iface_blocks: List[str] = []
+        if err_dis:
+            items = [
+                '<li class="alert-item">'
+                f'<div class="alert-item-head">{_pill("ERR-DISABLED", "crit", "crit")} '
+                f'<strong>{_esc(e.get("port"))}</strong></div>'
+                f'<div class="alert-item-reason">Motivo: <code>{_esc(e.get("reason"))}</code></div>'
+                "</li>"
+                for e in err_dis
+                if isinstance(e, dict)
+            ]
+            iface_blocks.append(f'<ul class="alert-list">{"".join(items)}</ul>')
+        else:
+            iface_blocks.append(
+                f'<div class="clean-state">{svg_icon("check", 16)} <span>Sin puertos bloqueados en estado err-disabled.</span></div>'
+            )
+
+        if err_counters:
+            err_items: List[str] = []
+            for ec in err_counters[:8]:
+                if not isinstance(ec, dict):
+                    continue
+                err_lbl = f"{ec.get('total', 0)} err"
+                err_items.append(
+                    '<li class="entry-item">'
+                    f'<div>{_pill(err_lbl, "warn")} <strong>{_esc(ec.get("port"))}</strong> '
+                    f'<span class="muted">FCS/CRC: {_esc(ec.get("fcs", 0))} · Rcv: {_esc(ec.get("rcv", 0))} · Align: {_esc(ec.get("align", 0))}</span></div>'
+                    "</li>"
+                )
+            iface_blocks.append(f'<div class="sub-block"><h4>Errores de trama L1/L2</h4><ul class="entry-list">{"".join(err_items)}</ul></div>')
+
+        if uplinks:
+            up_chips = [
+                f'<span class="port-chip"><code>{_esc(u.get("port"))}</code> {_esc(u.get("status"))} ({_esc(u.get("speed"))})</span>'
+                for u in uplinks
+                if isinstance(u, dict)
+            ]
+            iface_blocks.append(f'<div class="sub-block"><h4>Uplinks 10G / SFP+</h4><div class="chip-wrap">{"".join(up_chips)}</div></div>')
+
+        if hd_ports:
+            hd_txt = ", ".join(str(p.get("port", "")) for p in hd_ports if isinstance(p, dict))
+            iface_blocks.append(f'<div class="sub-block">{_pill("Half-Duplex", "warn")} <code>{_esc(hd_txt)}</code></div>')
+
+        speed_deg = ifaces.get("speed_degraded_ports", []) if isinstance(ifaces.get("speed_degraded_ports"), list) else []
+        if speed_deg:
+            sd_txt = ", ".join(
+                f"{p.get('port')} ({p.get('speed')})" for p in speed_deg[:6] if isinstance(p, dict)
+            )
+            sd_tone = "warn" if any(p.get("severity") == "WARN" for p in speed_deg if isinstance(p, dict)) else "info"
+            iface_blocks.append(f'<div class="sub-block">{_pill("Velocidad reducida", sd_tone)} <code>{_esc(sd_txt)}</code></div>')
+
+        subpanels.append(
+            '<div class="subpanel">'
+            f'<div class="subpanel-head"><span class="subpanel-icon">{svg_icon("globe", 16)}</span><h3>Interfaces y Capa 1/2</h3></div>'
+            f'{"".join(iface_blocks)}'
+            "</div>"
         )
 
-    if err_counters:
-        err_items = [
-            '<li class="entry-item">'
-            f'<div>{_pill(f"{ec.get("total", 0)} err", "warn")} <strong>{_esc(ec.get("port"))}</strong> '
-            f'<span class="muted">FCS/CRC: {_esc(ec.get("fcs", 0))} · Rcv: {_esc(ec.get("rcv", 0))} · Align: {_esc(ec.get("align", 0))}</span></div>'
-            "</li>"
-            for ec in err_counters[:8]
-            if isinstance(ec, dict)
-        ]
-        iface_blocks.append(f'<div class="sub-block"><h4>Errores de trama L1/L2</h4><ul class="entry-list">{"".join(err_items)}</ul></div>')
+    # --- Subpanel condicional: ETHERCHANNEL / LACP Y ÓPTICA SFP (DOM) ---
+    lag_list = ifaces.get("lag", []) if isinstance(ifaces.get("lag"), list) else []
+    transceivers = ifaces.get("transceivers", []) if isinstance(ifaces.get("transceivers"), list) else []
+    if category == "INTERFACES" or lag_list or transceivers:
+        opt_blocks: List[str] = []
+        if lag_list:
+            lag_items: List[str] = []
+            for ch in lag_list[:8]:
+                if not isinstance(ch, dict):
+                    continue
+                deg = bool(ch.get("degraded"))
+                ch_tone = "crit" if ch.get("status") != "up" else ("warn" if deg else "ok")
+                ch_badge = _pill("Degradado" if deg else "Activo", ch_tone)
+                mem_txt = ", ".join(
+                    f"{m.get('port')}({m.get('flag')})"
+                    for m in (ch.get("members") or [])
+                    if isinstance(m, dict)
+                )
+                lag_items.append(
+                    '<li class="entry-item">'
+                    f'<div><strong>{_esc(ch.get("port_channel"))}</strong> {ch_badge} '
+                    f'<span class="muted">{_esc(ch.get("protocol"))} ({_esc(ch.get("flags"))})</span></div>'
+                    f'<div class="muted">Miembros: <code>{_esc(mem_txt or "Sin miembros")}</code></div>'
+                    "</li>"
+                )
+            opt_blocks.append(f'<div class="sub-block"><h4>EtherChannel / LACP ({len(lag_list)})</h4><ul class="entry-list">{"".join(lag_items)}</ul></div>')
+        else:
+            opt_blocks.append(
+                f'<div class="clean-state">{svg_icon("info", 16)} <span>Sin grupos EtherChannel / LACP activos.</span></div>'
+            )
 
-    if uplinks:
-        up_chips = [
-            f'<span class="port-chip"><code>{_esc(u.get("port"))}</code> {_esc(u.get("status"))} ({_esc(u.get("speed"))})</span>'
-            for u in uplinks
-            if isinstance(u, dict)
-        ]
-        iface_blocks.append(f'<div class="sub-block"><h4>Uplinks 10G / SFP+</h4><div class="chip-wrap">{"".join(up_chips)}</div></div>')
+        if transceivers:
+            tr_items: List[str] = []
+            for tr in transceivers[:10]:
+                if not isinstance(tr, dict):
+                    continue
+                st_tr = str(tr.get("status") or "OK").upper()
+                tr_tone = "crit" if st_tr == "CRIT" else ("warn" if st_tr == "WARN" else "ok")
+                alerts_txt = " · ".join(str(a) for a in (tr.get("alerts") or [])[:2])
+                metrics_txt = (
+                    f"Temp: {tr.get('temp_c', '-')}°C · TX: {tr.get('tx_dbm', '-')} dBm · RX: {tr.get('rx_dbm', '-')} dBm"
+                )
+                tr_items.append(
+                    '<li class="entry-item">'
+                    f'<div><strong>{_esc(tr.get("port"))}</strong> {_pill(st_tr, tr_tone)} '
+                    f'<span class="muted">{_esc(metrics_txt)}</span></div>'
+                    + (f'<div class="muted">{_esc(alerts_txt)}</div>' if alerts_txt else "")
+                    + "</li>"
+                )
+            opt_blocks.append(f'<div class="sub-block"><h4>Óptica SFP / SFP+ (DOM)</h4><ul class="entry-list">{"".join(tr_items)}</ul></div>')
 
-    if hd_ports:
-        hd_txt = ", ".join(str(p.get("port", "")) for p in hd_ports if isinstance(p, dict))
-        iface_blocks.append(f'<div class="sub-block">{_pill("Half-Duplex", "warn")} <code>{_esc(hd_txt)}</code></div>')
+        subpanels.append(
+            '<div class="subpanel">'
+            f'<div class="subpanel-head"><span class="subpanel-icon">{svg_icon("diagnosis", 16)}</span><h3>EtherChannel / LACP y Óptica SFP</h3></div>'
+            f'{"".join(opt_blocks)}'
+            "</div>"
+        )
 
-    # Panel 2: PoE
-    if poe.get("supported"):
-        poe_rows = [
-            _kv_row("Presupuesto total", f"<strong>{_esc(poe.get('budget_watts', 'N/D'))} W</strong>"),
-            _kv_row("Consumo actual", f"<strong>{_esc(poe.get('used_watts', 'N/D'))} W</strong> ({_esc(poe.get('usage_pct', 0))}%)"),
-            _kv_row("Disponible", f"{_esc(poe.get('remaining_watts', 'N/D'))} W"),
-            _kv_row("Puertos alimentados", str(poe.get("active_ports", 0))),
+    # --- Subpanel condicional: DHCP SNOOPING, DAI Y GESTIÓN L3 ---
+    l3_data = switch_audit.get("l3", {}) if isinstance(switch_audit.get("l3"), dict) else {}
+    snoop = l2_sec.get("dhcp_snooping", {}) if isinstance(l2_sec.get("dhcp_snooping"), dict) else {}
+    dai = l2_sec.get("dai", {}) if isinstance(l2_sec.get("dai"), dict) else {}
+    if category == "DHCP_L3" or l3_data or snoop.get("supported") or dai.get("enabled"):
+        l3_blocks: List[str] = []
+        snoop_stats = snoop.get("stats", {}) if isinstance(snoop.get("stats"), dict) else {}
+        arp_data = l3_data.get("arp", {}) if isinstance(l3_data.get("arp"), dict) else {}
+        trust_ports = snoop.get("trusted_ports", []) if isinstance(snoop.get("trusted_ports"), list) else []
+        snoop_on = bool(snoop.get("enabled"))
+        no_trust = snoop_on and bool(snoop.get("operational_vlans") or snoop.get("configured_vlans")) and not trust_ports
+
+        if no_trust:
+            l3_blocks.append(
+                '<ul class="alert-list"><li class="alert-item">'
+                f'<div class="alert-item-head">{_pill("CRITICO", "crit", "crit")} '
+                "<strong>DHCP Snooping sin puerto trusted</strong></div>"
+                '<div class="alert-item-reason">Las respuestas del servidor DHCP serán descartadas hasta configurar <code>ip dhcp snooping trust</code> en el uplink.</div>'
+                "</li></ul>"
+            )
+
+        l3_rows = [
+            _kv_row("Default Gateway", _copy_code(l3_data.get("default_gateway") or "Sin configurar")),
+            _kv_row("DHCP Snooping", "Activo" if snoop_on else "Desactivado"),
+            _kv_row("VLANs Snooping", _esc(snoop.get("operational_vlans") or snoop.get("configured_vlans") or "Ninguna")),
+            _kv_row("Puertos Trusted", _esc(", ".join(trust_ports) if trust_ports else "Ninguno")),
+            _kv_row("Drops DHCP Snooping", str(snoop_stats.get("dropped", 0))),
+            _kv_row("Drops DAI (ARP Insp.)", str(dai.get("total_dropped", 0))),
+            _kv_row(
+                "Entradas ARP",
+                f"{_esc(arp_data.get('total_entries', 0))} (incompletas: {_esc(arp_data.get('incomplete_count', 0))})",
+            ),
         ]
-        poe_inner = f'<dl class="kv-grid">{"".join(poe_rows)}</dl>'
-        faulty_poe = poe.get("faulty_ports", [])
-        if faulty_poe:
-            f_items = [
-                f'<li class="alert-item"><div class="alert-item-head">{_pill(str(fp.get("oper", "FAULT")), "crit")} <strong>{_esc(fp.get("port"))}</strong></div></li>'
-                for fp in faulty_poe
-                if isinstance(fp, dict)
+        l3_blocks.append(f'<dl class="kv-grid">{"".join(l3_rows)}</dl>')
+
+        multi_ip = arp_data.get("multi_ip_macs", []) if isinstance(arp_data.get("multi_ip_macs"), list) else []
+        if multi_ip:
+            mi_items = [
+                f'<li class="entry-item"><div><code>{_esc(m.get("mac"))}</code> — '
+                f'<span class="muted">{_esc(", ".join(m.get("ips", [])))}</span></div></li>'
+                for m in multi_ip[:6]
+                if isinstance(m, dict)
             ]
-            poe_inner += f'<ul class="alert-list">{"".join(f_items)}</ul>'
-        powered = poe.get("powered_ports", [])
-        if powered:
-            p_items = [
-                f'<li class="entry-item"><div><strong>{_esc(pp.get("port"))}</strong> — {_esc(pp.get("watts"))} W <span class="muted">{_esc(pp.get("device"))}</span></div></li>'
-                for pp in powered[:8]
-                if isinstance(pp, dict)
+            l3_blocks.append(f'<div class="sub-block"><h4>MACs con múltiples IPs en ARP</h4><ul class="entry-list">{"".join(mi_items)}</ul></div>')
+
+        subpanels.append(
+            '<div class="subpanel">'
+            f'<div class="subpanel-head"><span class="subpanel-icon">{svg_icon("shield", 16)}</span><h3>DHCP Snooping, DAI y Gestión L3</h3></div>'
+            f'{"".join(l3_blocks)}'
+            "</div>"
+        )
+
+    # Panel base 2: PoE (siempre en GENERAL, POE o cuando haya telemetría PoE)
+    if category in ("GENERAL", "POE") or poe.get("supported"):
+        if poe.get("supported"):
+            poe_rows = [
+                _kv_row("Presupuesto total", f"<strong>{_esc(poe.get('budget_watts', 'N/D'))} W</strong>"),
+                _kv_row("Consumo actual", f"<strong>{_esc(poe.get('used_watts', 'N/D'))} W</strong> ({_esc(poe.get('usage_pct', 0))}%)"),
+                _kv_row("Disponible", f"{_esc(poe.get('remaining_watts', 'N/D'))} W"),
+                _kv_row("Puertos alimentados", str(poe.get("active_ports", 0))),
             ]
-            poe_inner += f'<div class="sub-block"><h4>Equipos PoE activos</h4><ul class="entry-list">{"".join(p_items)}</ul></div>'
-    else:
-        poe_inner = f'<div class="clean-state">{svg_icon("info", 16)} <span>Sin telemetría PoE o equipo sin soporte PoE.</span></div>'
+            poe_inner = f'<dl class="kv-grid">{"".join(poe_rows)}</dl>'
+            faulty_poe = poe.get("faulty_ports", [])
+            if faulty_poe:
+                f_items = [
+                    f'<li class="alert-item"><div class="alert-item-head">{_pill(str(fp.get("oper", "FAULT")), "crit")} <strong>{_esc(fp.get("port"))}</strong></div></li>'
+                    for fp in faulty_poe
+                    if isinstance(fp, dict)
+                ]
+                poe_inner += f'<ul class="alert-list">{"".join(f_items)}</ul>'
+            poe_police = poe.get("police", {}) if isinstance(poe.get("police"), dict) else {}
+            overdrawn = poe_police.get("overdrawn_ports", []) if isinstance(poe_police.get("overdrawn_ports"), list) else []
+            if overdrawn:
+                ov_items = [
+                    f'<li class="alert-item"><div class="alert-item-head">{_pill("OVERDRAWN", "crit")} <strong>{_esc(op.get("port"))}</strong></div>'
+                    f'<div class="alert-item-reason">Consumo: {_esc(op.get("oper_watts"))} W / Límite: {_esc(op.get("cutoff_watts"))} W · Acción: <code>{_esc(op.get("action"))}</code></div></li>'
+                    for op in overdrawn[:6]
+                    if isinstance(op, dict)
+                ]
+                poe_inner += f'<div class="sub-block"><h4>Sobreconsumo PoE Police</h4><ul class="alert-list">{"".join(ov_items)}</ul></div>'
+            admin_off = poe.get("admin_off_ports", []) if isinstance(poe.get("admin_off_ports"), list) else []
+            if admin_off:
+                poe_inner += f'<div class="sub-block">{_pill("PoE apagado (off)", "info")} <code>{_esc(", ".join(str(p) for p in admin_off[:8]))}</code></div>'
+            powered = poe.get("powered_ports", [])
+            if powered:
+                p_items = [
+                    f'<li class="entry-item"><div><strong>{_esc(pp.get("port"))}</strong> — {_esc(pp.get("watts"))} W <span class="muted">{_esc(pp.get("device"))}</span></div></li>'
+                    for pp in powered[:8]
+                    if isinstance(pp, dict)
+                ]
+                poe_inner += f'<div class="sub-block"><h4>Equipos PoE activos</h4><ul class="entry-list">{"".join(p_items)}</ul></div>'
+        else:
+            poe_inner = f'<div class="clean-state">{svg_icon("info", 16)} <span>Sin telemetría PoE o equipo sin soporte PoE.</span></div>'
 
-    # Panel 3: Salud física y recursos
-    health_rows = [
-        _kv_row("Ventiladores", _esc(env.get("fan_status") or "N/D")),
-        _kv_row(
-            "Temperatura",
-            f"{_esc(env.get('temperature_c'))} °C ({_esc(env.get('temperature_status') or 'OK')})"
-            if env.get("temperature_c") is not None
-            else _esc(env.get("temperature_status") or "N/D"),
-        ),
-        _kv_row("Fuente (PSU)", _esc(env.get("psu_status") or "N/D")),
-        _kv_row(
-            "CPU (5s / 1m / 5m)",
-            f"{_esc(cpu.get('cpu_5s', '-'))}% / {_esc(cpu.get('cpu_1m', '-'))}% / {_esc(cpu.get('cpu_5m', '-'))}%",
-        ),
-        _kv_row(
-            "Memoria RAM",
-            f"{_esc(mem.get('usage_pct'))}%" if mem.get("usage_pct") is not None else "N/D",
-        ),
-    ]
+        subpanels.append(
+            '<div class="subpanel">'
+            f'<div class="subpanel-head"><span class="subpanel-icon">{svg_icon("battery", 16)}</span><h3>Energía PoE</h3></div>'
+            f"{poe_inner}"
+            "</div>"
+        )
 
-    # Panel 4: VLANs, Spanning Tree y Vecinos CDP/LLDP
-    vlans = switching.get("vlans", {}) if isinstance(switching.get("vlans"), dict) else {}
-    stp = switching.get("stp", {}) if isinstance(switching.get("stp"), dict) else {}
+    # Panel base 3: Salud física y recursos (en GENERAL o cuando existan datos de sensores/CPU)
+    if category == "GENERAL" or env.get("fan_status") or cpu.get("cpu_5m") is not None:
+        health_rows = [
+            _kv_row("Ventiladores", _esc(env.get("fan_status") or "N/D")),
+            _kv_row(
+                "Temperatura",
+                f"{_esc(env.get('temperature_c'))} °C ({_esc(env.get('temperature_status') or 'OK')})"
+                if env.get("temperature_c") is not None
+                else _esc(env.get("temperature_status") or "N/D"),
+            ),
+            _kv_row("Fuente (PSU)", _esc(env.get("psu_status") or "N/D")),
+            _kv_row(
+                "CPU (5s / 1m / 5m)",
+                f"{_esc(cpu.get('cpu_5s', '-'))}% / {_esc(cpu.get('cpu_1m', '-'))}% / {_esc(cpu.get('cpu_5m', '-'))}%",
+            ),
+            _kv_row(
+                "Memoria RAM",
+                f"{_esc(mem.get('usage_pct'))}%" if mem.get("usage_pct") is not None else "N/D",
+            ),
+        ]
+        subpanels.append(
+            '<div class="subpanel">'
+            f'<div class="subpanel-head"><span class="subpanel-icon">{svg_icon("thermometer", 16)}</span><h3>Salud física y recursos</h3></div>'
+            f'<dl class="kv-grid">{"".join(health_rows)}</dl>'
+            "</div>"
+        )
+
+    # Panel base 4: VLANs, Spanning Tree y Vecinos CDP/LLDP (en GENERAL o si hay vecinos)
     neighbors = switching.get("neighbors", []) if isinstance(switching.get("neighbors"), list) else []
-
-    sw_rows = [
-        _kv_row("VLANs activas", str(vlans.get("count", 0))),
-        _kv_row("Modo STP", _esc(stp.get("mode") or "N/D")),
-        _kv_row(
-            "Puertos STP",
-            f"Fwd: {_esc(stp.get('forwarding', 0))} · Blk: {_esc(stp.get('blocking', 0))} · Activos: {_esc(stp.get('active', 0))}",
-        ),
-    ]
-    sw_inner = f'<dl class="kv-grid">{"".join(sw_rows)}</dl>'
-    if neighbors:
-        n_items = [
-            '<li class="entry-item">'
-            f'<div><strong>{_esc(nb.get("device_id"))}</strong> <span class="muted">({_esc(nb.get("platform"))})</span></div>'
-            f'<div class="muted">Local: <code>{_esc(nb.get("local_intf"))}</code> → Remoto: <code>{_esc(nb.get("port_id"))}</code></div>'
-            "</li>"
-            for nb in neighbors[:8]
-            if isinstance(nb, dict)
+    if category == "GENERAL" or neighbors:
+        sw_rows = [
+            _kv_row("VLANs activas", str(vlans.get("count", 0))),
+            _kv_row("Modo STP", _esc(stp.get("mode") or "N/D")),
+            _kv_row(
+                "Puertos STP",
+                f"Fwd: {_esc(stp.get('forwarding', 0))} · Blk: {_esc(stp.get('blocking', 0))} · Activos: {_esc(stp.get('active', 0))}",
+            ),
         ]
-        sw_inner += f'<div class="sub-block"><h4>Vecinos CDP / LLDP</h4><ul class="entry-list">{"".join(n_items)}</ul></div>'
+        sw_inner = f'<dl class="kv-grid">{"".join(sw_rows)}</dl>'
+        if neighbors:
+            n_items = [
+                '<li class="entry-item">'
+                f'<div><strong>{_esc(nb.get("device_id"))}</strong> <span class="muted">({_esc(nb.get("platform"))})</span></div>'
+                f'<div class="muted">Local: <code>{_esc(nb.get("local_intf"))}</code> → Remoto: <code>{_esc(nb.get("port_id"))}</code></div>'
+                "</li>"
+                for nb in neighbors[:8]
+                if isinstance(nb, dict)
+            ]
+            sw_inner += f'<div class="sub-block"><h4>Vecinos CDP / LLDP</h4><ul class="entry-list">{"".join(n_items)}</ul></div>'
+        subpanels.append(
+            '<div class="subpanel">'
+            f'<div class="subpanel-head"><span class="subpanel-icon">{svg_icon("layers", 16)}</span><h3>VLANs, STP y Vecinos</h3></div>'
+            f"{sw_inner}"
+            "</div>"
+        )
 
     # Anexo colapsable de logs críticos y salida cruda
     recent_logs = logs.get("recent_lines", []) if isinstance(logs.get("recent_lines"), list) else []
@@ -1508,11 +2065,17 @@ def _render_switch_section(switch_audit: Dict[str, Any]) -> str:
 
     raw_html = ""
     if raw_cmds:
-        raw_parts = [
-            f'<div class="sub-block"><h4>{_copy_code(k)}</h4><pre>{_esc(v)}</pre></div>'
-            for k, v in raw_cmds.items()
-            if v
-        ]
+        raw_parts: List[str] = []
+        for k, v in raw_cmds.items():
+            if not v:
+                continue
+            meta = cmd_meta.get(k, {}) if isinstance(cmd_meta.get(k), dict) else {}
+            badges = ""
+            if meta.get("used_fallback"):
+                badges += f" {_pill('fallback', 'info')}"
+            if meta.get("truncated"):
+                badges += f" {_pill('truncado', 'warn')}"
+            raw_parts.append(f'<div class="sub-block"><h4>{_copy_code(k)}{badges}</h4><pre>{_esc(v)}</pre></div>')
         if raw_parts:
             raw_html = (
                 '<details class="collapsible" style="margin-top:0.75rem">'
@@ -1528,8 +2091,8 @@ def _render_switch_section(switch_audit: Dict[str, Any]) -> str:
             <div class="section-title-group">
                 <span class="section-icon">{svg_icon("layers", 18)}</span>
                 <div>
-                    <h2>Auditoría de Switch (Consola Serial)</h2>
-                    <p class="section-desc">Identidad, puertos L1/L2, energía PoE, salud de chasis y conmutación</p>
+                    <h2>Auditoría de Switch — {_esc(category_label)}</h2>
+                    <p class="section-desc">Telemetría por consola serial ({_esc(switch_audit.get("vendor_name") or "Switch")})</p>
                 </div>
             </div>
         </div>
@@ -1537,36 +2100,10 @@ def _render_switch_section(switch_audit: Dict[str, Any]) -> str:
             <dl class="kv-grid kv-two-col">
                 {"".join(identity_rows)}
             </dl>
+            {notice_html}
         </div>
         <div class="subsystem-grid">
-            <div class="subpanel">
-                <div class="subpanel-head">
-                    <span class="subpanel-icon">{svg_icon("globe", 16)}</span>
-                    <h3>Interfaces y Capa 1/2</h3>
-                </div>
-                {"".join(iface_blocks)}
-            </div>
-            <div class="subpanel">
-                <div class="subpanel-head">
-                    <span class="subpanel-icon">{svg_icon("battery", 16)}</span>
-                    <h3>Energía PoE</h3>
-                </div>
-                {poe_inner}
-            </div>
-            <div class="subpanel">
-                <div class="subpanel-head">
-                    <span class="subpanel-icon">{svg_icon("thermometer", 16)}</span>
-                    <h3>Salud física y recursos</h3>
-                </div>
-                <dl class="kv-grid">{"".join(health_rows)}</dl>
-            </div>
-            <div class="subpanel">
-                <div class="subpanel-head">
-                    <span class="subpanel-icon">{svg_icon("layers", 16)}</span>
-                    <h3>VLANs, STP y Vecinos</h3>
-                </div>
-                {sw_inner}
-            </div>
+            {"".join(subpanels)}
         </div>
         {logs_html}
         {raw_html}

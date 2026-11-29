@@ -92,7 +92,7 @@ at least `Pillow`) before trusting a test run. The QR tests additionally need
 | `core/serial_console.py` | Serial port discovery (`/dev/ttyUSB*`, `/dev/ttyACM*`), auto-baud & passive vendor detection |
 | `core/errors.py` | `NoticeLevel`, `FormattedNotice`, `format_oled_error` — traducción de errores a avisos OLED |
 | `plugins/endpoints/` | HID endpoint plugins: `hid_windows.py`, `hid_linux.py` |
-| `plugins/switches/` | Switch CLI profiles (`base.py`, `cisco_ios.py`, `tplink_jetstream.py`, `generic_serial.py`) |
+| `plugins/switches/` | Switch CLI profiles (`base.py`, `cisco_parsers.py`, `cisco_ios.py`, `tplink_jetstream.py`, `hpe_aruba_switch.py`, `hpe_aruba_cx.py`, `hpe_comware.py`, `generic_serial.py`) |
 | `ui/display.py` | `ScreenManager`, `HeroCardDeckView`, `DetailCardView`, `NoticeView`, `UpdateProgressView`, `QRCodeView` |
 | `ui/icons.py` | `IconRenderer` — librería de iconos pixel-art 20x20 monocromáticos cacheados |
 | `ui/theme.py` | Sistema visual OLED (cabecera/pie unificados, ajuste de texto en píxeles, badges, spinner, scrollbar) |
@@ -335,3 +335,10 @@ workstation and drives the Pi over SSH.
   (see "Deploy / install"); any dependency change gets reinstalled into `.venv`.
 - Keep user-facing strings and docstrings in Spanish; identifiers, logger names and API
   paths in English.
+- **Keep documentation in sync (`README.md` + `AGENTS.md`):** after every significant
+  change to REI — including new or modified plugins, switch/endpoint support scope, menu
+  hierarchy, OLED controls/views, hardware/pinout, USB modes, HTTP/API routes,
+  configuration keys, dependencies, test suite or `install.sh` — update `README.md`
+  (preserving its layout and Spanish prose) and `AGENTS.md` (when operational facts or
+  constraints change). Verify every documented path, flag, constant and support level
+  directly against the code; never leave stale or unverified claims.

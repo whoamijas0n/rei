@@ -111,12 +111,23 @@ _PASSIVE_VENDOR_RULES: Tuple[Tuple[str, Tuple[re.Pattern, ...]], ...] = (
         (
             re.compile(r"\barubaos-?cx\b", re.IGNORECASE),
             re.compile(r"\baos-?cx\b", re.IGNORECASE),
+            re.compile(r"\baruba\s+6[0-4]00\b", re.IGNORECASE),
+        ),
+    ),
+    (
+        "hpe_comware",
+        (
+            re.compile(r"\bcomware\b", re.IGNORECASE),
+            re.compile(r"\bflexnetwork\b", re.IGNORECASE),
+            re.compile(r"\bh3c\b", re.IGNORECASE),
+            re.compile(r"\bhpe?\s+(?:1950|5130|5510|5700|5900)\b", re.IGNORECASE),
         ),
     ),
     (
         "hp_procurve",
         (
             re.compile(r"\bprocurve\b", re.IGNORECASE),
+            re.compile(r"\barubaos-?switch\b", re.IGNORECASE),
             re.compile(r"\bhewlett-?packard\b", re.IGNORECASE),
             re.compile(r"\baruba\b", re.IGNORECASE),
             re.compile(r"\bhp\s+j\d{4}", re.IGNORECASE),
@@ -650,6 +661,45 @@ class SerialConsoleManager:
                 prompt_line="User:",
                 detected_vendor="tplink_jetstream",
                 hostname_hint="",
+                signals={"dsr": True, "cts": True},
+            )
+
+        if scenario == "hpe_aruba":
+            banner = "ArubaOS-Switch 2930F\nARUBA-2930F-PISO1#"
+            return SerialProbeResult(
+                port=port,
+                baudrate=9600,
+                prompt_state=ConsolePromptState.PRIV_EXEC,
+                banner_text=banner,
+                prompt_line="ARUBA-2930F-PISO1#",
+                detected_vendor="hp_procurve",
+                hostname_hint="ARUBA-2930F-PISO1",
+                signals={"dsr": True, "cts": True},
+            )
+
+        if scenario == "hpe_cx":
+            banner = "ArubaOS-CX FL.10.10\nCX-6200F-CORE#"
+            return SerialProbeResult(
+                port=port,
+                baudrate=115200,
+                prompt_state=ConsolePromptState.PRIV_EXEC,
+                banner_text=banner,
+                prompt_line="CX-6200F-CORE#",
+                detected_vendor="aruba_cx",
+                hostname_hint="CX-6200F-CORE",
+                signals={"dsr": True, "cts": True},
+            )
+
+        if scenario == "hpe_comware":
+            banner = "HPE Comware Software\n<HPE-5130-LAB>"
+            return SerialProbeResult(
+                port=port,
+                baudrate=9600,
+                prompt_state=ConsolePromptState.USER_EXEC,
+                banner_text=banner,
+                prompt_line="<HPE-5130-LAB>",
+                detected_vendor="hpe_comware",
+                hostname_hint="HPE-5130-LAB",
                 signals={"dsr": True, "cts": True},
             )
 

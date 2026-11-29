@@ -1591,7 +1591,16 @@ class REIApp:
         # ----------------------------------------------------
         def create_switch_category_deck(profile_id: Optional[str]) -> HeroCardDeckView:
             deck = HeroCardDeckView("TIPO PROBLEMA")
-            for cat_key, cat_label, cat_icon in SWITCH_MENU_CATEGORIES:
+            selected_profile = DEFAULT_SWITCH_REGISTRY.get(profile_id) if profile_id else None
+            categories = [
+                entry
+                for entry in SWITCH_MENU_CATEGORIES
+                if selected_profile is None or selected_profile.supports_category(entry[0])
+            ]
+            if not categories:
+                categories = list(SWITCH_MENU_CATEGORIES[:1])
+
+            for cat_key, cat_label, cat_icon in categories:
                 deck.add_card(
                     HeroCard(
                         title=cat_label,

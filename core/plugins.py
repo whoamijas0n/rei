@@ -683,6 +683,7 @@ class SystemStatusPlugin(IDiagnosticPlugin):
 
 try:
     from netmiko import ConnectHandler as _NetmikoConnectHandler
+    from netmiko.ssh_dispatcher import CLASS_MAPPER as _NETMIKO_CLASS_MAPPER
     from netmiko.exceptions import (
         NetmikoAuthenticationException as _NetmikoAuthError,
         NetmikoTimeoutException as _NetmikoTimeoutError,
@@ -691,6 +692,7 @@ try:
     NETMIKO_AVAILABLE = True
 except ImportError:
     _NetmikoConnectHandler = None  # type: ignore
+    _NETMIKO_CLASS_MAPPER = {}  # type: ignore
     _NetmikoAuthError = Exception  # type: ignore
     _NetmikoTimeoutError = TimeoutError  # type: ignore
     _NetmikoReadTimeout = TimeoutError  # type: ignore
@@ -806,6 +808,25 @@ class CiscoSerialPlugin(IDiagnosticPlugin):
             return self._connection_factory(**params)
         if not NETMIKO_AVAILABLE or _NetmikoConnectHandler is None:
             raise RuntimeError("La libreria netmiko no esta instalada en el entorno.")
+
+        # Netmiko 4.x solo registra 'cisco_ios_serial' en CLASS_MAPPER, aunque
+        # BaseConnection soporta protocol='serial' para cualquier driver cuyo
+        # device_type contenga '_serial'. Si '<vendor>_serial' no está en CLASS_MAPPER,
+        # instanciamos el driver base del fabricante manteniendo device_type='*_serial'.
+        req_type = str(params["device_type"])
+        if _NETMIKO_CLASS_MAPPER and req_type not in _NETMIKO_CLASS_MAPPER and req_type.endswith("_serial"):
+            base_type = req_type[: -len("_serial")]
+            driver_cls = _NETMIKO_CLASS_MAPPER.get(base_type)
+            if driver_cls is not None:
+                logger.debug(
+                    f"Usando driver Netmiko '{base_type}' en modo serial ({req_type}) sobre {device}"
+                )
+                return driver_cls(**params)
+            logger.warning(
+                f"Driver Netmiko '{req_type}' no registrado; usando 'cisco_ios_serial' como transporte serial"
+            )
+            params["device_type"] = "cisco_ios_serial"
+
         return _NetmikoConnectHandler(**params)
 
     @staticmethod
@@ -915,7 +936,7 @@ class CiscoSerialPlugin(IDiagnosticPlugin):
         if progress_cb:
             progress_cb("Identificando marca...", 0.32)
 
-        probe_cmds = ("show version", "show system-info", "display version")
+        probe_cmds = ("show version", "show system-info", "show system", "display version")
         combined_output: List[str] = []
         prefetched: Dict[str, str] = {}
         for cmd in probe_cmds:
@@ -943,35 +964,34 @@ class CiscoSerialPlugin(IDiagnosticPlugin):
         progress_cb: Optional[Callable[[str, float], None]],
     ) -> DiagnosticResult:
         """Ejecuta los parsers reales sobre salidas simuladas en DRY-RUN / MOCK."""
+        cat_label = get_switch_category_label(norm_cat)
         if progress_cb:
-            progress_cb("Leyendo interfaces...", 0.55)
+            progress_cb(f"Consultando {cat_label[:12]}...", 0.55)
         time.sleep(0.10)
         if progress_cb:
-            progress_cb("Revisando PoE y salud...", 0.78)
+            progress_cb("Procesando telemetria...", 0.78)
         time.sleep(0.10)
 
-        if profile.vendor_id == "cisco_ios":
-            outputs = get_mock_cisco_2960s_outputs()
-            if not is_privileged:
-                outputs = {k: v for k, v in outputs.items() if k != "logging"}
-        elif profile.vendor_id == "tplink_jetstream":
-            outputs = {
-                "version": (
-                    "System Name: SW-TPLINK-LAB\n"
-                    "Hardware Version: TL-SG3428MP 2.0\n"
-                    "Firmware Version: 2.0.5 Build 20230510\n"
-                    "Running Time: 12 days 04:15:22\n"
-                ),
-                "interfaces_status": "Gi1/0/1 LinkUp 1000M Full\n",
-                "vlans": "1 default active\n",
-                "stp": "Spanning Tree enabled (RSTP)\n",
-            }
-        else:
-            outputs = {
-                "version": "Switch Generico CLI v1.0 (Simulado)\n",
-                "interfaces_status": "Port 1 UP 1000Mbps\n",
-                "vlans": "VLAN 1 Default\n",
-            }
+        outputs = dict(profile.get_mock_outputs(category=norm_cat))
+        skipped_priv: List[str] = []
+        if not is_privileged:
+            for cmd in profile.get_commands(category=norm_cat, is_privileged=True):
+                if cmd.requires_privileged:
+                    skipped_priv.append(cmd.command)
+                    outputs.pop(cmd.key, None)
+
+        support_level = profile.get_category_support_level(norm_cat)
+        support_notice = ""
+        if support_level == "partial":
+            support_notice = (
+                f"Perfil {profile.display_name} con soporte parcial para {cat_label}: "
+                "se capturo salida CLI para reporte movil y analisis IA."
+            )
+        elif support_level == "fallback":
+            support_notice = (
+                f"Perfil {profile.display_name} sin bateria dedicada para {cat_label}: "
+                "se aplico recoleccion basica segura."
+            )
 
         ctx = {
             "category": norm_cat,
@@ -981,7 +1001,9 @@ class CiscoSerialPlugin(IDiagnosticPlugin):
             "port_kind": probe.port.kind if probe.port else "USB_RJ45",
             "baudrate": probe.baudrate,
             "signals": dict(probe.signals),
-            "skipped_privileged": ["show logging"] if not is_privileged else [],
+            "skipped_privileged": skipped_priv,
+            "support_level": support_level,
+            "support_notice": support_notice,
         }
         outcome = profile.parse_outputs(outputs, context=ctx)
         return self._finalize_outcome(outcome, progress_cb=progress_cb)
@@ -993,6 +1015,11 @@ class CiscoSerialPlugin(IDiagnosticPlugin):
     ) -> DiagnosticResult:
         """Registra el informe en REIWebServer y arma el DiagnosticResult final."""
         report_id = "latest"
+        support_level = str(
+            outcome.switch_audit.get("support_level", "full")
+            if isinstance(outcome.switch_audit, dict)
+            else "full"
+        )
         if self.web_server is not None and hasattr(self.web_server, "store_local_report"):
             try:
                 report_id = self.web_server.store_local_report(
@@ -1004,6 +1031,7 @@ class CiscoSerialPlugin(IDiagnosticPlugin):
                         "vendor_id": outcome.vendor_id,
                         "vendor_name": outcome.vendor_name,
                         "category": outcome.category,
+                        "support_level": support_level,
                         "switch_audit": outcome.switch_audit,
                     },
                     overall_status=outcome.overall_status,
@@ -1034,6 +1062,7 @@ class CiscoSerialPlugin(IDiagnosticPlugin):
                 "vendor_name": outcome.vendor_name,
                 "category": outcome.category,
                 "category_label": get_switch_category_label(outcome.category),
+                "support_level": support_level,
                 "hostname": outcome.hostname,
             },
         )

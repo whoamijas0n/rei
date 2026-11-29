@@ -244,36 +244,109 @@ class GeminiDiagnosticAnalyzer:
             return {}
         return None
 
+    @staticmethod
+    def _build_switch_raw_excerpt(switch_audit: Dict[str, Any], max_chars: int = 5000) -> Dict[str, str]:
+        """
+        Extrae un resumen acotado de `raw_commands` para perfiles con soporte
+        parcial/genérico (TP-Link, HPE, Genérico), permitiendo que Gemini
+        diagnostique directamente la salida CLI sin exceder el límite de tokens.
+        """
+        raw_cmds = switch_audit.get("raw_commands")
+        if not isinstance(raw_cmds, dict) or not raw_cmds:
+            return {}
+        excerpt: Dict[str, str] = {}
+        remaining = max_chars
+        per_cmd_cap = max(400, max_chars // max(1, len(raw_cmds)))
+        for key, val in raw_cmds.items():
+            text = str(val or "").strip()
+            if not text or remaining <= 0:
+                continue
+            chunk = text[: min(per_cmd_cap, remaining)]
+            if len(text) > len(chunk):
+                chunk = f"{chunk}\n...[truncado]"
+            excerpt[str(key)] = chunk
+            remaining -= len(chunk)
+        return excerpt
+
     def _build_switch_analysis_prompt(self, data: Dict[str, Any], switch_audit: Dict[str, Any]) -> str:
-        """Construye un prompt especializado en switches de red (L1/L2/L3, PoE, STP, salud)."""
-        # Excluir raw_commands extensos para no saturar el contexto del LLM
+        """Construye un prompt especializado en switches de red (L1/L2/L3, PoE, STP, MAC, VLANs)."""
+        # Excluir raw_commands extensos para no saturar el contexto del LLM, salvo soporte parcial/fallback
         compact_audit = {
             k: v for k, v in switch_audit.items() if k != "raw_commands"
         }
+        category_key = str(compact_audit.get("category") or "GENERAL").upper()
         category_label = str(
             compact_audit.get("category_label")
             or data.get("category")
             or "PROBLEMAS GENERALES"
         )
         vendor_name = str(compact_audit.get("vendor_name") or data.get("os_type") or "SWITCH")
+        support_level = str(compact_audit.get("support_level") or "full").lower()
+
+        if support_level in ("partial", "fallback"):
+            excerpt = self._build_switch_raw_excerpt(switch_audit, max_chars=5000)
+            if excerpt:
+                compact_audit["raw_excerpt"] = excerpt
+
+        focus_map: Dict[str, str] = {
+            "VLANS_TRUNKS": (
+                "ENFOQUE PRIORITARIO (VLANS Y TRUNKS):\n"
+                "- Verifica discrepancias de VLAN nativa (Native VLAN mismatch) entre trunks y eventos en syslog.\n"
+                "- Detecta VLANs locales activas que NO estén permitidas en los enlaces trunk, VLANs suspendidas, "
+                "trunks en negociación DTP dinámica y puertos de usuario dejados en VLAN 1 default.\n"
+                "- Evalúa el modo y revisión VTP si aplica."
+            ),
+            "MAC_TABLE": (
+                "ENFOQUE PRIORITARIO (TABLA MAC Y PORT-SECURITY):\n"
+                "- Detecta MAC flapping en syslog y direcciones MAC duplicadas en múltiples puertos de la misma VLAN (CRIT).\n"
+                "- Identifica puertos de acceso (no trunk) con múltiples direcciones MAC (posible mini-switch/hub no autorizado).\n"
+                "- Evalúa saturación de la tabla CAM y cualquier violación o bloqueo por Port-Security."
+            ),
+            "STP": (
+                "ENFOQUE PRIORITARIO (SPANNING TREE Y BUCLES L2):\n"
+                "- Evalúa puertos inconsistentes (PVID_Inc, Root_Inc, Loop_Inc) y bloqueos err-disabled por BPDU Guard / Loopback Detection (CRIT).\n"
+                "- Analiza tormentas o cambios recientes de topología (TCN) indicando VLAN y puerto origen.\n"
+                "- Verifica si este switch actúa como Root Bridge local y si es apropiado para su rol."
+            ),
+            "INTERFACES": (
+                "ENFOQUE PRIORITARIO (PUERTOS, CAPA 1, LACP Y ÓPTICA SFP):\n"
+                "- Evalúa grupos EtherChannel/LACP degradados o caídos y miembros suspendidos/down.\n"
+                "- Analiza telemetría óptica DOM/DDM de transceptores SFP/SFP+ (potencia RX/TX y temperatura fuera de umbral).\n"
+                "- Correlaciona errores CRC/FCS, half-duplex, enlaces Gigabit degradados a 10/100 Mbps y vecinos CDP/LLDP."
+            ),
+            "POE": (
+                "ENFOQUE PRIORITARIO (POE Y ENERGÍA):\n"
+                "- Evalúa el uso frente al presupuesto total (>85% WARN, >95% CRIT), fallas faulty/power-deny y sobreconsumos PoE police (overdrawn = CRIT).\n"
+                "- Verifica estado de fuentes PSU, eventos ILPOWER en syslog y puertos con PoE deshabilitado manualmente."
+            ),
+            "DHCP_L3": (
+                "ENFOQUE PRIORITARIO (DHCP SNOOPING, DAI, ARP Y GESTIÓN L3):\n"
+                "- Si DHCP Snooping está activo sin ningún puerto trusted, clasifícalo inmediatamente como CRIT (bloquea DHCP legítimo).\n"
+                "- Evalúa paquetes descartados por DHCP Snooping (posible Rogue DHCP) o por Dynamic ARP Inspection (DAI).\n"
+                "- Verifica SVIs de gestión, presencia de default-gateway, entradas ARP incompletas y MACs con múltiples IPs."
+            ),
+        }
+        focus_directives = focus_map.get(category_key, "")
+        focus_block = f"\n{focus_directives}\n" if focus_directives else ""
         data_str = json.dumps(compact_audit, indent=2, ensure_ascii=False)
 
         return f"""Eres un Ingeniero Principal de Redes y Switching Empresarial (CCIE / infraestructura L1-L3). Analiza la siguiente telemetría recolectada por consola serial por el dispositivo de campo REI para el switch ({vendor_name}), enfocándote en la categoría de diagnóstico: {category_label}.
 
 TELEMETRÍA DEL SWITCH:
 {data_str}
-
+{focus_block}
 DIRECTIVAS CRÍTICAS DE ANÁLISIS:
 1. Salud Física y Chasis:
-   - Evalúa ventiladores, temperatura, fuentes de poder (PSU), carga de CPU y uso de memoria. Cualquier falla de ventilador/PSU o temperatura crítica es CRIT.
+   - Evalúa ventiladores, temperatura, fuentes de poder (PSU), carga de CPU y uso de memoria cuando estén presentes. Cualquier falla de ventilador/PSU o temperatura crítica es CRIT.
 2. Puertos, Capa 1/2 y Errores:
    - Detecta puertos en estado err-disabled e indica el motivo exacto (bpduguard, psecure-violation, link-flap, etc.).
    - Analiza errores CRC/FCS/Align/Rcv en interfaces activas y enlaces en half-duplex (posible cable defectuoso, transceptor SFP o duplex mismatch).
    - Evalúa estado de uplinks (especialmente SFP+ 10G) y vecinos CDP/LLDP.
 3. Energía PoE:
    - Si el switch soporta PoE, evalúa el consumo frente al presupuesto total (>85% es WARN) y reporta de inmediato cualquier puerto PoE en falla (faulty / power-deny) como CRIT.
-4. Conmutación y Estabilidad:
-   - Revisa modo Spanning Tree, VLANs activas y eventos críticos en el buffer de logging.
+4. Conmutación, VLANs, MAC y Estabilidad STP:
+   - Revisa modo Spanning Tree, Root Bridge, cambios TCN, inconsistencias STP, Native VLAN mismatch, VLANs faltantes en trunks, MAC flapping, puertos access multi-MAC, violaciones Port-Security y eventos críticos en syslog.
+   - Si existe `raw_excerpt` (perfil parcial o genérico), extrae también hallazgos directamente de la salida CLI capturada.
 5. Plan de Acción:
    - Proporciona comandos CLI exactos de verificación y remediación acordes al fabricante detectado ({vendor_name}).
 
@@ -282,7 +355,7 @@ Responde ÚNICAMENTE con un objeto JSON válido con la siguiente estructura exac
   "summary": "Resumen ejecutivo de 2 a 3 líneas del estado del switch, fallas críticas y severidad.",
   "overall_status": "OK" | "WARN" | "CRIT",
   "root_causes": [
-    "Causa raíz 1 identificada (indicando subsistema: Chasis, PoE, Capa 1/2, STP o Seguridad)",
+    "Causa raíz 1 identificada (indicando subsistema: Chasis, PoE, Capa 1/2, VLANs, Tabla MAC, STP o Seguridad)",
     "Causa raíz 2 identificada"
   ],
   "action_plan": [
@@ -456,6 +529,178 @@ Responde ÚNICAMENTE con un objeto JSON válido con la siguiente estructura exac
             action_plan.append("Alinear autonegociacion speed/duplex en ambos extremos del enlace")
             if status != "CRIT":
                 status = "WARN"
+
+        # 5b. VLANs y Trunks (Native VLAN mismatch, VLANs suspendidas o faltantes en trunks)
+        switching = switch_audit.get("switching", {}) if isinstance(switch_audit.get("switching"), dict) else {}
+        vlans = switching.get("vlans", {}) if isinstance(switching.get("vlans"), dict) else {}
+        trunks = switching.get("trunks", {}) if isinstance(switching.get("trunks"), dict) else {}
+        mac_tbl = switching.get("mac_table", {}) if isinstance(switching.get("mac_table"), dict) else {}
+        l2_sec = switching.get("l2_security", {}) if isinstance(switching.get("l2_security"), dict) else {}
+        psec = l2_sec.get("port_security", {}) if isinstance(l2_sec.get("port_security"), dict) else {}
+        stp = switching.get("stp", {}) if isinstance(switching.get("stp"), dict) else {}
+
+        nm_events = trunks.get("native_mismatch_events", []) if isinstance(trunks.get("native_mismatch_events"), list) else []
+        if nm_events:
+            root_causes.append(f"[VLANs/Trunks] Native VLAN mismatch detectado ({len(nm_events)} evento(s) en syslog)")
+            action_plan.append("Alinear la VLAN nativa en ambos extremos del trunk y verificar con: show interfaces trunk")
+            status = "CRIT"
+        elif isinstance(trunks.get("native_vlans"), list) and len(trunks["native_vlans"]) > 1:
+            natives = ", ".join(str(n) for n in trunks["native_vlans"])
+            root_causes.append(f"[VLANs/Trunks] VLAN nativa inconsistente entre trunks ({natives})")
+            action_plan.append("Homologar 'switchport trunk native vlan' entre los enlaces trunk del switch")
+            if status != "CRIT":
+                status = "WARN"
+
+        susp_vlans = vlans.get("suspended_vlans", []) if isinstance(vlans.get("suspended_vlans"), list) else []
+        if susp_vlans:
+            sv = ", ".join(str(v.get("id", "")) for v in susp_vlans[:4] if isinstance(v, dict))
+            root_causes.append(f"[VLANs] VLAN(s) suspendida(s) o no soportadas: {sv}")
+            action_plan.append("Reactivar las VLANs requeridas y confirmar propagacion en trunks")
+            if status != "CRIT":
+                status = "WARN"
+
+        miss_trunks = trunks.get("missing_on_trunks", []) if isinstance(trunks.get("missing_on_trunks"), list) else []
+        if miss_trunks:
+            sample_m = ", ".join(f"VLAN {m.get('vlan_id')}" for m in miss_trunks[:4] if isinstance(m, dict))
+            root_causes.append(f"[Trunks] VLAN(s) locales no permitidas en enlaces trunk: {sample_m}")
+            action_plan.append("Incluir las VLANs faltantes con: switchport trunk allowed vlan add <id>")
+            if status != "CRIT":
+                status = "WARN"
+
+        # 5c. Tabla MAC y Port-Security
+        flaps = mac_tbl.get("macflap_events", []) if isinstance(mac_tbl.get("macflap_events"), list) else []
+        if flaps:
+            root_causes.append(f"[Tabla MAC] MAC flapping activo ({len(flaps)} evento(s) en syslog)")
+            action_plan.append("Revisar bucle L2 o bridge duplicado entre los puertos reportados en MACFLAP")
+            status = "CRIT"
+
+        dup_macs = mac_tbl.get("duplicate_macs", []) if isinstance(mac_tbl.get("duplicate_macs"), list) else []
+        if dup_macs:
+            root_causes.append(f"[Tabla MAC] {len(dup_macs)} direccion(es) MAC duplicada(s) en multiples puertos")
+            action_plan.append("Rastrear origen de la MAC duplicada con: show mac address-table address <mac>")
+            status = "CRIT"
+
+        viol_ports = psec.get("violation_ports", []) if isinstance(psec.get("violation_ports"), list) else []
+        if viol_ports:
+            vp_txt = ", ".join(str(p.get("port", "")) for p in viol_ports[:4] if isinstance(p, dict))
+            root_causes.append(f"[Port-Security] Violaciones de seguridad detectadas en: {vp_txt}")
+            action_plan.append("Auditar equipos conectados y ejecutar: show port-security interface <puerto>")
+            status = "CRIT"
+
+        multi_mac = mac_tbl.get("multi_mac_access_ports", []) if isinstance(mac_tbl.get("multi_mac_access_ports"), list) else []
+        if multi_mac:
+            mm_txt = ", ".join(
+                f"{p.get('port')} ({p.get('count')} MACs)" for p in multi_mac[:3] if isinstance(p, dict)
+            )
+            root_causes.append(f"[Tabla MAC] Puerto(s) access con multiples MACs (posible mini-switch): {mm_txt}")
+            action_plan.append("Verificar si existe un switch no gestionado o AP en modo puente conectado al puerto")
+            if status != "CRIT":
+                status = "WARN"
+
+        # 5d. Spanning Tree avanzado (puertos inconsistentes y tormentas TCN)
+        inc_ports = stp.get("inconsistent_ports", []) if isinstance(stp.get("inconsistent_ports"), list) else []
+        if inc_ports:
+            ip_txt = ", ".join(
+                f"{p.get('port')} ({p.get('reason')})" for p in inc_ports[:3] if isinstance(p, dict)
+            )
+            root_causes.append(f"[STP] {len(inc_ports)} puerto(s) STP inconsistente(s): {ip_txt}")
+            action_plan.append("Resolver inconsistencia PVID/Root/Loop Guard y validar: show spanning-tree inconsistentports")
+            status = "CRIT"
+
+        tcn = stp.get("tcn", {}) if isinstance(stp.get("tcn"), dict) else {}
+        unstable_tcn = tcn.get("unstable_vlans", []) if isinstance(tcn.get("unstable_vlans"), list) else []
+        if unstable_tcn:
+            top_u = unstable_tcn[0] if isinstance(unstable_tcn[0], dict) else {}
+            root_causes.append(
+                f"[STP] Inestabilidad de topologia (TCN) reciente en {len(unstable_tcn)} VLAN(s) "
+                f"(ej. {top_u.get('vlan', 'VLAN')}: {top_u.get('topology_changes', 0)} cambios)"
+            )
+            action_plan.append("Habilitar PortFast/Edge en puertos de usuario y estabilizar enlaces fluctuantes")
+            if status != "CRIT":
+                status = "WARN"
+
+        # 5d-bis. EtherChannel/LACP, Óptica SFP (DOM), PoE Police y DHCP/L3 (Fase 2)
+        lag_list = ifaces.get("lag", []) if isinstance(ifaces.get("lag"), list) else []
+        deg_lag = [ch for ch in lag_list if isinstance(ch, dict) and ch.get("degraded")]
+        if deg_lag:
+            l_txt = ", ".join(f"{ch.get('port_channel')} ({ch.get('flags')})" for ch in deg_lag[:3])
+            root_causes.append(f"[EtherChannel/LACP] {len(deg_lag)} grupo(s) LAG degradado(s): {l_txt}")
+            action_plan.append("Revisar miembros del Port-Channel con: show etherchannel summary y show lacp neighbor")
+            if any(ch.get("status") != "up" for ch in deg_lag):
+                status = "CRIT"
+            elif status != "CRIT":
+                status = "WARN"
+
+        sfps = ifaces.get("transceivers", []) if isinstance(ifaces.get("transceivers"), list) else []
+        for tr in sfps[:4]:
+            if not isinstance(tr, dict):
+                continue
+            tr_st = str(tr.get("status") or "OK").upper()
+            if tr_st in ("WARN", "CRIT"):
+                al = "; ".join(str(a) for a in (tr.get("alerts") or [])[:2])
+                root_causes.append(f"[Optica SFP] {tr.get('port', 'SFP')}: {al}")
+                action_plan.append(f"Revisar fibra y transceptor en {tr.get('port')} con: show interfaces {tr.get('port')} transceiver detail")
+                if tr_st == "CRIT":
+                    status = "CRIT"
+                elif status != "CRIT":
+                    status = "WARN"
+
+        poe_police = poe.get("police", {}) if isinstance(poe.get("police"), dict) else {}
+        overdrawn = poe_police.get("overdrawn_ports", []) if isinstance(poe_police.get("overdrawn_ports"), list) else []
+        if overdrawn:
+            ov_txt = ", ".join(str(p.get("port", "")) for p in overdrawn[:4] if isinstance(p, dict))
+            root_causes.append(f"[PoE Police] Sobreconsumo PoE (overdrawn) detectado en: {ov_txt}")
+            action_plan.append("Revisar clase PoE del equipo y politica 'show power inline police'")
+            status = "CRIT"
+
+        snoop = l2_sec.get("dhcp_snooping", {}) if isinstance(l2_sec.get("dhcp_snooping"), dict) else {}
+        dai = l2_sec.get("dai", {}) if isinstance(l2_sec.get("dai"), dict) else {}
+        l3_data = switch_audit.get("l3", {}) if isinstance(switch_audit.get("l3"), dict) else {}
+        snoop_on = bool(snoop.get("enabled"))
+        trust_ports = snoop.get("trusted_ports", []) if isinstance(snoop.get("trusted_ports"), list) else []
+        if snoop_on and bool(snoop.get("operational_vlans") or snoop.get("configured_vlans")) and not trust_ports:
+            root_causes.append("[DHCP Snooping] Activo sin ningun puerto trusted (bloquea asignacion DHCP)")
+            action_plan.append("Configurar 'ip dhcp snooping trust' en el puerto uplink hacia el servidor DHCP")
+            status = "CRIT"
+
+        snoop_drops = int((snoop.get("stats", {}) if isinstance(snoop.get("stats"), dict) else {}).get("dropped", 0) or 0)
+        if snoop_drops > 0:
+            root_causes.append(f"[DHCP Snooping] {snoop_drops} paquete(s) DHCP descartado(s) en puertos untrusted")
+            action_plan.append("Auditar posible Rogue DHCP con: show ip dhcp snooping statistics")
+            if status != "CRIT":
+                status = "WARN"
+
+        dai_drops = int(dai.get("total_dropped", 0) or 0)
+        if dai_drops > 0:
+            root_causes.append(f"[ARP Inspection] DAI descarto {dai_drops} trama(s) ARP")
+            action_plan.append("Verificar bindings y estadisticas DAI con: show ip arp inspection statistics")
+            if status != "CRIT":
+                status = "WARN"
+
+        if l3_data and l3_data.get("management_interfaces") and not l3_data.get("default_gateway"):
+            root_causes.append("[Gestion L3] Switch con SVI de gestion sin default-gateway configurado")
+            action_plan.append("Configurar puerta de enlace con: ip default-gateway <IP_GATEWAY>")
+            if status != "CRIT":
+                status = "WARN"
+
+        # 5e. Incorporar hallazgos normalizados emitidos por cualquier perfil multi-vendor si no hay causas aún
+        raw_findings = switch_audit.get("findings", []) if isinstance(switch_audit.get("findings"), list) else []
+        if raw_findings and not root_causes:
+            for item in raw_findings[:5]:
+                if not isinstance(item, dict):
+                    continue
+                sev = str(item.get("severity", "INFO")).upper()
+                area = str(item.get("area", "Switch"))
+                msg = str(item.get("message", "")).strip()
+                rec = str(item.get("recommendation", "")).strip()
+                if msg:
+                    root_causes.append(f"[{area}] {msg}")
+                if rec and rec not in action_plan:
+                    action_plan.append(rec)
+                if sev == "CRIT":
+                    status = "CRIT"
+                elif sev == "WARN" and status != "CRIT":
+                    status = "WARN"
 
         # 6. Eventos críticos en syslog si aún no hay hallazgos
         crit_logs = logs.get("critical_events", []) if isinstance(logs.get("critical_events"), list) else []
