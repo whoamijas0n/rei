@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="img/logo.png" alt="logo" width="600" height="auto" />
+
 <h1>REI System</h1>
 
 **Portable Multi-Interface Diagnostic Hub** — Diagnóstico de Switches, Endpoints HID & Telemetría con IA
