@@ -764,6 +764,5 @@ rei/
 
 Este proyecto se distribuye bajo la licencia **GNU General Public License v3.0 (GPL-3.0)**. Puedes usar, estudiar, modificar y redistribuir el software bajo los términos de esta licencia, manteniendo el mismo licenciamiento copyleft en cualquier obra derivada y sin garantía explícita ni implícita.
 
-Consulta el texto completo en el archivo [LICENSE](LICENSE).
 
 ---
