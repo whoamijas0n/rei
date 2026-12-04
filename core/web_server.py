@@ -49,6 +49,11 @@ class StoredReport:
         self.hardware_audit = data.get("hardware_audit") or self.telemetry.get("hardware_audit", {})
         self.malware_audit = data.get("malware_audit") or self.telemetry.get("malware_audit", {})
         self.osi_network = data.get("osi_network") or self.telemetry.get("osi_network") or self.telemetry.get("osi", {})
+        self.performance_audit = data.get("performance_audit") or self.telemetry.get("performance_audit", {})
+        self.stability_audit = data.get("stability_audit") or self.telemetry.get("stability_audit", {})
+        self.storage_audit = data.get("storage_audit") or self.telemetry.get("storage_audit", {})
+        self.peripherals_audit = data.get("peripherals_audit") or self.telemetry.get("peripherals_audit", {})
+        self.domain_audit = data.get("domain_audit") or self.telemetry.get("domain_audit", {})
         self.switch_audit = data.get("switch_audit") or self.telemetry.get("switch_audit", {})
         self.ai_analysis: Optional[Dict[str, Any]] = None
         self.overall_status = "OK"
@@ -65,6 +70,11 @@ class StoredReport:
             "hardware_audit": self.hardware_audit,
             "malware_audit": self.malware_audit,
             "osi_network": self.osi_network,
+            "performance_audit": self.performance_audit,
+            "stability_audit": self.stability_audit,
+            "storage_audit": self.storage_audit,
+            "peripherals_audit": self.peripherals_audit,
+            "domain_audit": self.domain_audit,
             "switch_audit": self.switch_audit,
             "telemetry": self.telemetry,
             "metrics": self.metrics,
@@ -118,10 +128,10 @@ class REIWebServer:
         @self.app.get("/api/v1/payload/windows", response_class=PlainTextResponse)
         @self.app.get("/api/v1/script/windows/{category:path}", response_class=PlainTextResponse)
         @self.app.get("/api/v1/script/windows", response_class=PlainTextResponse)
-        def get_windows_script(category: str = "COMPLETO"):
+        def get_windows_script(category: str = "GENERAL"):
             from plugins.endpoints.hid_windows import WindowsPayloadGenerator
-            norm_cat = urllib.parse.unquote(category).strip("/") if category else "COMPLETO"
-            script = WindowsPayloadGenerator.get_powershell_script(norm_cat or "COMPLETO", server_url=self.base_url)
+            norm_cat = urllib.parse.unquote(category).strip("/") if category else "GENERAL"
+            script = WindowsPayloadGenerator.get_powershell_script(norm_cat or "GENERAL", server_url=self.base_url)
             return PlainTextResponse(script, media_type="text/plain; charset=utf-8")
 
         @self.app.get("/l/{category:path}", response_class=PlainTextResponse)
@@ -130,10 +140,10 @@ class REIWebServer:
         @self.app.get("/api/v1/payload/linux", response_class=PlainTextResponse)
         @self.app.get("/api/v1/script/linux/{category:path}", response_class=PlainTextResponse)
         @self.app.get("/api/v1/script/linux", response_class=PlainTextResponse)
-        def get_linux_script(category: str = "COMPLETO"):
+        def get_linux_script(category: str = "GENERAL"):
             from plugins.endpoints.hid_linux import LinuxPayloadGenerator
-            norm_cat = urllib.parse.unquote(category).strip("/") if category else "COMPLETO"
-            script = LinuxPayloadGenerator.get_bash_script(norm_cat or "COMPLETO", server_url=self.base_url)
+            norm_cat = urllib.parse.unquote(category).strip("/") if category else "GENERAL"
+            script = LinuxPayloadGenerator.get_bash_script(norm_cat or "GENERAL", server_url=self.base_url)
             return PlainTextResponse(script, media_type="text/plain; charset=utf-8")
 
         @self.app.post("/api/v1/endpoint/report")
@@ -209,10 +219,16 @@ class REIWebServer:
         hardware_audit: Optional[Dict[str, Any]] = None,
         malware_audit: Optional[Dict[str, Any]] = None,
         osi_network: Optional[Dict[str, Any]] = None,
+        performance_audit: Optional[Dict[str, Any]] = None,
+        stability_audit: Optional[Dict[str, Any]] = None,
+        storage_audit: Optional[Dict[str, Any]] = None,
+        peripherals_audit: Optional[Dict[str, Any]] = None,
+        domain_audit: Optional[Dict[str, Any]] = None,
         switch_audit: Optional[Dict[str, Any]] = None,
     ) -> str:
         """Stores a report constructed locally by REI and returns its report_id."""
         report_id = str(uuid.uuid4())[:8]
+        t_dict = telemetry if isinstance(telemetry, dict) else {}
         stored = StoredReport(
             report_id=report_id,
             data={
@@ -220,25 +236,34 @@ class REIWebServer:
                 "category": category,
                 "hostname": hostname,
                 "telemetry": telemetry,
-                "hardware": hardware or (telemetry.get("hardware", {}) if isinstance(telemetry, dict) else {}),
-                "hardware_audit": hardware_audit or (telemetry.get("hardware_audit", {}) if isinstance(telemetry, dict) else {}),
-                "malware_audit": malware_audit or (telemetry.get("malware_audit", {}) if isinstance(telemetry, dict) else {}),
-                "osi_network": osi_network or (telemetry.get("osi_network") or telemetry.get("osi", {}) if isinstance(telemetry, dict) else {}),
-                "switch_audit": switch_audit or (telemetry.get("switch_audit", {}) if isinstance(telemetry, dict) else {}),
+                "hardware": hardware or t_dict.get("hardware", {}),
+                "hardware_audit": hardware_audit or t_dict.get("hardware_audit", {}),
+                "malware_audit": malware_audit or t_dict.get("malware_audit", {}),
+                "osi_network": osi_network or (t_dict.get("osi_network") or t_dict.get("osi", {})),
+                "performance_audit": performance_audit or t_dict.get("performance_audit", {}),
+                "stability_audit": stability_audit or t_dict.get("stability_audit", {}),
+                "storage_audit": storage_audit or t_dict.get("storage_audit", {}),
+                "peripherals_audit": peripherals_audit or t_dict.get("peripherals_audit", {}),
+                "domain_audit": domain_audit or t_dict.get("domain_audit", {}),
+                "switch_audit": switch_audit or t_dict.get("switch_audit", {}),
             },
         )
         stored.overall_status = overall_status
         stored.ai_analysis = ai_analysis
-        if hardware:
-            stored.hardware = hardware
-        if hardware_audit:
-            stored.hardware_audit = hardware_audit
-        if malware_audit:
-            stored.malware_audit = malware_audit
-        if osi_network:
-            stored.osi_network = osi_network
-        if switch_audit:
-            stored.switch_audit = switch_audit
+        for attr_name, explicit_val in (
+            ("hardware", hardware),
+            ("hardware_audit", hardware_audit),
+            ("malware_audit", malware_audit),
+            ("osi_network", osi_network),
+            ("performance_audit", performance_audit),
+            ("stability_audit", stability_audit),
+            ("storage_audit", storage_audit),
+            ("peripherals_audit", peripherals_audit),
+            ("domain_audit", domain_audit),
+            ("switch_audit", switch_audit),
+        ):
+            if explicit_val:
+                setattr(stored, attr_name, explicit_val)
 
         with self._lock:
             self._reports[report_id] = stored
@@ -409,32 +434,32 @@ class REIWebServer:
                         self.wfile.write(data.encode("utf-8"))
                     elif parsed_path == "/w" or parsed_path.startswith("/w/") or parsed_path.startswith("/api/v1/payload/windows") or parsed_path.startswith("/api/v1/script/windows"):
                         if parsed_path in ("/w", "/w/"):
-                            cat = "COMPLETO"
+                            cat = "GENERAL"
                         elif parsed_path.startswith("/w/"):
                             cat = parsed_path[3:]
                         elif "/windows/" in parsed_path:
                             cat = parsed_path.split("/windows/")[-1]
                         else:
-                            cat = "COMPLETO"
+                            cat = "GENERAL"
                         cat = urllib.parse.unquote(cat)
                         from plugins.endpoints.hid_windows import WindowsPayloadGenerator
-                        script = WindowsPayloadGenerator.get_powershell_script(cat or "COMPLETO", server_url=outer.base_url)
+                        script = WindowsPayloadGenerator.get_powershell_script(cat or "GENERAL", server_url=outer.base_url)
                         self.send_response(200)
                         self.send_header("Content-Type", "text/plain; charset=utf-8")
                         self.end_headers()
                         self.wfile.write(script.encode("utf-8"))
                     elif parsed_path == "/l" or parsed_path.startswith("/l/") or parsed_path.startswith("/api/v1/payload/linux") or parsed_path.startswith("/api/v1/script/linux"):
                         if parsed_path in ("/l", "/l/"):
-                            cat = "COMPLETO"
+                            cat = "GENERAL"
                         elif parsed_path.startswith("/l/"):
                             cat = parsed_path[3:]
                         elif "/linux/" in parsed_path:
                             cat = parsed_path.split("/linux/")[-1]
                         else:
-                            cat = "COMPLETO"
+                            cat = "GENERAL"
                         cat = urllib.parse.unquote(cat)
                         from plugins.endpoints.hid_linux import LinuxPayloadGenerator
-                        script = LinuxPayloadGenerator.get_bash_script(cat or "COMPLETO", server_url=outer.base_url)
+                        script = LinuxPayloadGenerator.get_bash_script(cat or "GENERAL", server_url=outer.base_url)
                         self.send_response(200)
                         self.send_header("Content-Type", "text/plain; charset=utf-8")
                         self.end_headers()

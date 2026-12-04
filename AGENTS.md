@@ -41,11 +41,14 @@ by the joystick/buttons.
 
 ### USB modes (`core/usb_modes.py`)
 
-`UTILIDADES → MODO USB` switches between **normal** (host/storage, gadget service off) and
-**keyboard HID** (`dwc2` peripheral + `libcomposite` with `functions/hid.usb0` and an
-RNDIS/ECM network function). The change regenerates `/usr/local/bin/usb_gadget.sh`,
-enables `usb_gadget.service` and may require a reboot or a UDC reload. On the Zero 2 W the
-single OTG port means HID gadget and USB-keyboard host mode are mutually exclusive.
+`UTILIDADES → MODO USB` switches between **normal** (`MODO_NORMAL`: host/storage, gadget
+service off) and **keyboard HID** (`MODO_TECLADO_HID_LINUX` ECM+HID or
+`MODO_TECLADO_HID_WIN` RNDIS+HID, `dwc2` peripheral + `libcomposite` with
+`functions/hid.usb0`). For all 3 modes, the change updates `config.txt`, regenerates
+`/usr/local/bin/usb_gadget.sh` / `usb_gadget.service` as needed, flushes disks (`os.sync()`),
+and automatically powers off the Pi (`execute_system_poweroff()`) so the next cold boot
+enumerates cleanly. On the Zero 2 W the single OTG port means HID gadget and USB-keyboard
+host mode are mutually exclusive.
 
 ## Commands
 
@@ -91,7 +94,7 @@ at least `Pillow`) before trusting a test run. The QR tests additionally need
 | `core/pisugar.py` | PiSugar 3 UPS telemetry (I2C / sysfs / socket / simulated) |
 | `core/serial_console.py` | Serial port discovery (`/dev/ttyUSB*`, `/dev/ttyACM*`), auto-baud & passive vendor detection |
 | `core/errors.py` | `NoticeLevel`, `FormattedNotice`, `format_oled_error` — traducción de errores a avisos OLED |
-| `plugins/endpoints/` | HID endpoint plugins: `hid_windows.py`, `hid_linux.py` |
+| `plugins/endpoints/` | HID endpoint plugins (`base.py`, `hid_windows.py`, `hid_linux.py`, `windows_probes.py`, `linux_probes.py`) |
 | `plugins/switches/` | Switch CLI profiles (`base.py`, `cisco_parsers.py`, `cisco_ios.py`, `tplink_jetstream.py`, `hpe_aruba_switch.py`, `hpe_aruba_cx.py`, `hpe_comware.py`, `generic_serial.py`) |
 | `ui/display.py` | `ScreenManager`, `HeroCardDeckView`, `DetailCardView`, `NoticeView`, `UpdateProgressView`, `QRCodeView` |
 | `ui/icons.py` | `IconRenderer` — librería de iconos pixel-art 20x20 monocromáticos cacheados |
@@ -212,8 +215,8 @@ The injected payload is a **micro-stager**, not the full script:
    `GET /w/{CATEGORY}` (Windows) or `GET /l/{CATEGORY}` (Linux) — and executes it.
 3. The script POSTs telemetry back to `POST /api/v1/endpoint/report`.
 
-Canonical categories (see `normalize_category` in `plugins/endpoints/hid_windows.py`):
-`RED`, `HARDWARE`, `MALWARE`, `LOGS`, `COMPLETO`. Anything else collapses to `COMPLETO`.
+Canonical categories (see `EndpointCategory` / `normalize_endpoint_category` in `plugins/endpoints/base.py`):
+`GENERAL`, `RED`, `RENDIMIENTO`, `ESTABILIDAD`, `HARDWARE`, `ALMACENAMIENTO`, `PERIFERICOS`, `DOMINIO`, `MALWARE`. Legacy `COMPLETO` and anything unknown collapse to `GENERAL`. Default HTTP report timeout is `25 s`, extended to `30 s` for `ESTABILIDAD` and `ALMACENAMIENTO`.
 
 **Race guard:** capture `web_server.get_report_watermark()` *before* injecting, then
 `wait_for_report(watermark=...)`. A report that arrives while the injection is still

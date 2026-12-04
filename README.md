@@ -72,7 +72,7 @@ El entorno de ejecución objetivo verificado en el proyecto es el siguiente:
 > **Notas críticas de arquitectura de hardware:**
 > - **Parámetros de arranque (`config.txt`)**: SPI0 (`/dev/spidev0.0`), I2C-1 (`/dev/i2c-1`) y USB OTG (`dtoverlay=dwc2`) son periféricos de tiempo de arranque. Deben escribirse en la **región sin filtro** de `/boot/firmware/config.txt` (antes del primer encabezado `[sección]`) y requieren **reinicio** para materializarse.
 > - **Mantener SPI1 deshabilitado**: los pines `GPIO19`, `GPIO20`, `GPIO21` y `GPIO26` están asignados al joystick y botones del HAT OLED.
-> - **Puerto OTG único**: la Raspberry Pi Zero 2 W posee un solo controlador USB OTG, por lo que el **Modo USB Normal (Host)** —necesario para cable consola serial, teclado USB físico y adaptadores USB— y los **Modos HID Gadget** (`/dev/hidg0` + `usb0`) son mutuamente excluyentes y requieren cambio desde `UTILIDADES → MODO USB` con reinicio.
+> - **Puerto OTG único**: la Raspberry Pi Zero 2 W posee un solo controlador USB OTG, por lo que el **Modo USB Normal (Host)** —necesario para cable consola serial, teclado USB físico y adaptadores USB— y los **Modos HID Gadget** (`/dev/hidg0` + `usb0`) son mutuamente excluyentes y requieren cambio desde `UTILIDADES → MODO USB` (el equipo se apaga de forma segura para aplicar el nuevo perfil en el próximo encendido).
 
 ---
 
@@ -107,11 +107,11 @@ MAIN (Nivel 0)
 │   └── ESCANER SNMP                  → [Stub reservado] Escaneo SNMP v2c/v3 en subred local
 ├── ENDPOINTS PC
 │   ├── WINDOWS HOST
-│   │   ├── TECLADO ESPAÑOL (es)      → 5 categorías (Red, Hardware, Malware, Otros/Logs, Completo)
-│   │   └── TECLADO INGLES (us)       → 5 categorías (Red, Hardware, Malware, Otros/Logs, Completo)
+│   │   ├── TECLADO ESPAÑOL (es)      → 9 categorías (General, Red, Rendimiento, Estabilidad, Hardware, Almacenamiento, Periféricos, Dominio, Malware)
+│   │   └── TECLADO INGLES (us)       → 9 categorías (General, Red, Rendimiento, Estabilidad, Hardware, Almacenamiento, Periféricos, Dominio, Malware)
 │   └── LINUX HOST
-│       ├── TECLADO ESPAÑOL (es)      → 5 categorías (Red, Hardware, Malware, Otros/Logs, Completo)
-│       └── TECLADO INGLES (us)       → 5 categorías (Red, Hardware, Malware, Otros/Logs, Completo)
+│       ├── TECLADO ESPAÑOL (es)      → 9 categorías (General, Red, Rendimiento, Estabilidad, Hardware, Almacenamiento, Periféricos, Dominio, Malware)
+│       └── TECLADO INGLES (us)       → 9 categorías (General, Red, Rendimiento, Estabilidad, Hardware, Almacenamiento, Periféricos, Dominio, Malware)
 └── BOVEDA / VAULT                    → [Stub reservado] Bóveda de credenciales y llaves SSH
 ```
 
@@ -181,18 +181,22 @@ Sistema de auditoría no destructiva para estaciones de trabajo Windows y Linux 
 2. **Inyección de micro-stager compacto**:
    - **Windows (`Win + R`)**: inyecta `powershell -w h -NoProfile -NonInteractive -ep bypass -EncodedCommand <Base64 UTF-16LE>` con la instrucción `irm -useb http://10.0.0.1:8000/w/{CAT}|iex` (< 200 caracteres, compatible con el límite del cuadro Ejecutar).
    - **Linux (`Ctrl + Alt + T`)**: inyecta con espacio inicial (para no ensuciar el historial) `(curl -s -m 5 http://10.0.0.1:8000/l/{CAT}||wget -qO- http://10.0.0.1:8000/l/{CAT})|sh >/dev/null 2>&1 & disown` y cierra la terminal limpiamente.
-3. **Recolección y exfiltración local**: el script completo descargado del servidor local de REI ejecuta consultas de solo lectura y envía un JSON estructurado mediante `POST /api/v1/endpoint/report` sobre la subred aislada `usb0` (`timeout = 25 s`).
+3. **Recolección y exfiltración local**: el script completo descargado del servidor local de REI ejecuta consultas de solo lectura y envía un JSON estructurado mediante `POST /api/v1/endpoint/report` sobre la subred aislada `usb0` (`timeout = 25 s`, ampliado automáticamente a `30 s` en `ESTAB. / FALLOS` y `ALMACENAMIENTO`).
 4. **Post-diagnóstico y reporte móvil**: al recibir la telemetría, REI ofrece `ANALISIS CON IA` o `INFORME SIN IA` y genera el código QR en pantalla.
 
-**Categorías de diagnóstico para Endpoints PC:**
+**Categorías de diagnóstico para Endpoints PC (`ENDPOINT_MENU_CATEGORIES`):**
 
-| Opción del Menú | Token | Telemetría en Windows (PowerShell / CIM / WMI) | Telemetría en Linux (Bash / `/sys` / `/proc`) |
+| Opción del Menú | Token | Telemetría en Windows (PowerShell 5.1/7 / CIM / WMI) | Telemetría en Linux (POSIX `sh` / `/sys` / `/proc`) |
 |---|---|---|---|
+| `ANALISIS GENERAL` | `GENERAL` *(alias `COMPLETO`)* | Triaje rápido consolidado: identidad de hardware, carga CPU/RAM, uptime, ocupación de `C:`, conteo de eventos críticos 24h, pila OSI L7/L3/L2 y producto antivirus | Triaje rápido consolidado: identidad de hardware, carga CPU/RAM, uptime, uso de disco `/`, conteo de servicios fallidos y pila OSI L3/L2 |
 | `RED / CONEXION` | `RED` | Identidad hardware + pila OSI completa L7–L1: DNS y latencia, HTTP `msftconnecttest` (portal cautivo), dominio AD, conexiones TCP, sockets TCP `gw:53` y `1.1.1.1:443`, IP/máscara/gateway/MTU, ping gateway e Internet (`8.8.8.8`), `tracert` (4 saltos), ARP gateway, `netsh wlan` (SSID/BSSID/señal/canal), velocidad y estado de enlace | Identidad hardware + pila OSI completa L7–L1: `/etc/resolv.conf`, `getent ahosts`, HTTP `generate_204` (portal cautivo), `ss` TCP establecidas, IP/gateway/MTU/RTT, ping gateway e Internet, `traceroute` (4 saltos), `ip neigh`, Wi-Fi (`iwgetid`/`nmcli`), velocidad, `carrier` y `operstate` |
+| `RENDIMIENTO` | `RENDIMIENTO` | Uptime real (`LastBootUpTime`), carga CPU/núcleos, RAM y uso de `PageFile`, plan de energía activo (`powercfg`), Top 5 procesos por CPU y RAM, y elementos de inicio automático (`Win32_StartupCommand`) | Uptime, `load average` (1/5/15 min), CPU/RAM/Swap (`free -m`), perfil de energía/governor, Top 5 procesos por CPU y RAM, procesos zombi (`Z`) / espera I/O (`D`), OOM-killer, autostart y `systemd-analyze` |
+| `ESTAB. / FALLOS` | `ESTABILIDAD` | *Minidumps* (`C:\Windows\Minidump`), eventos `System` 7d (`Kernel-Power 41`, `BugCheck 1001`, apagado `6008`), crashes de apps (`1000`/`1002`), dispositivos con error de driver (`ConfigManagerErrorCode`), servicios automáticos detenidos y reinicio pendiente (`timeout 30 s`) | Servicios `systemd` fallidos (sistema/usuario), errores críticos del arranque (`journalctl`/`dmesg`), *segfaults*/*coredumps* (`coredumpctl`), montajes en solo lectura (`ro`) y `/var/run/reboot-required` (`timeout 30 s`) |
 | `ANALISIS HARDWARE` | `HARDWARE` | Sistema, placa base, BIOS, CPU (núcleos/hilos/frecuencia/carga), RAM y módulos DIMM por slot, discos físicos y predicción de fallo **SMART** (`MSStorageDriver_FailurePredictStatus`), volúmenes lógicos y % libre, GPU (driver/VRAM/resolución) y batería | DMI (fabricante/modelo/placa/BIOS), CPU (núcleos/MHz/carga/temperatura `thermal_zone0`), RAM (`free`), discos físicos (`lsblk` tipo/bus/rotacional), particiones (`df -h`), GPU (`lspci`) y batería (`BAT0`/`BAT1`) |
+| `ALMACENAMIENTO` | `ALMACENAMIENTO` | Volúmenes lógicos (% usado/libre), carpetas más pesadas del perfil y temporales (con tope de tiempo para HDD), Papelera de reciclaje, errores recientes de disco/NTFS (`Get-WinEvent`) y estado BitLocker si corre elevado (`timeout 30 s`) | Uso de particiones (`df -TP`) e **inodos** (`df -iP`), carpetas pesadas en `$HOME`, `/var/log`, `/tmp` y `/var/cache`, archivos eliminados aún abiertos (`lsof +L1`), montajes `ro` y errores FS/I/O en kernel (`timeout 30 s`) |
+| `PERIFERICOS` | `PERIFERICOS` | Estado del servicio `Spooler`, impresoras configuradas (puerto/IP, `Offline`/`Error`), trabajos en cola (`Win32_PrintJob`), dispositivos USB y errores PnP, audio, cámaras y monitores | Estado de `cups`/`cupsd`, impresoras y colas (`lpstat -p -d -v -o`), dispositivos USB (`lsusb`) y errores USB en kernel, audio (`pactl`/ALSA), cámaras (`/sys/class/video4linux`) y pantallas activas (`/sys/class/drm`) |
+| `DOMINIO Y SESION` | `DOMINIO` | Usuario/perfil (detección de perfil temporal `TEMP`), unión AD y Entra ID (`dsregcmd /status`, SSO/PRT), reloj NTP (`w32tm`), unidades de red mapeadas (UNC), proxy sanitizado, perfiles VPN y certificados personales vencidos o < 30 días | Usuario/grupos, integración `realm`/`sssd`/`winbind`, estado Kerberos (`klist`), reloj NTP (`timedatectl`/`chronyc`), montajes SMB/NFS/SSHFS, variables proxy sanitizadas y conexiones VPN (`nmcli`/`tun*`/`wg*`) |
 | `ANALISIS MALWARE` | `MALWARE` | Triage DFIR: estado de Antivirus (`SecurityCenter2`), Firewall (`HNetCfg.FwPolicy2`), procesos desde `AppData\Local\Temp` o `Users\Public`, suplantación (`svchost`/`lsass`/`explorer`/`services` fuera de `System32`), persistencia (`HKCU`/`HKLM` `Run` y `Startup`), conexiones salientes hacia puertos C2 (`4444, 1337, 6667, 8888, 9001, 31337`), puertos en escucha, secuestro de `hosts`, ejecutables/scripts recientes (< 7 días) en `%TEMP%` y `threat_score` (`BAJO`/`MEDIO`/`CRITICO`) | Triage DFIR: ClamAV/`rkhunter`, Firewall (`ufw`/`iptables`), módulo MAC (`AppArmor`/`SELinux`), procesos en `/tmp`, `/dev/shm`, `/var/tmp` o binarios eliminados en memoria (`(deleted)`), persistencia (`crontab` y `systemctl --user`), sockets TCP hacia puertos C2 (`4444, 1337, 6667, 8888, 9001, 31337`), puertos en escucha (`ss -tulpn`), alteración de `/etc/hosts`, ejecutables recientes (< 7 días) en `/tmp` y `/dev/shm`, y `threat_score` |
-| `OTROS PROBLEMAS` | `LOGS` | Últimos 3 eventos críticos/error (`Level 1, 2`) del registro `System` (`Get-WinEvent`) y servicios automáticos detenidos | Servicios fallidos (`systemctl --failed`) y porcentaje de uso de disco raíz (`/`) |
-| `ANALISIS COMPLETO` | `COMPLETO` | Consolidado rápido: identidad de hardware, carga CPU/RAM, pila OSI L7/L3/L2 (DNS, portal cautivo, IP/gateway, ping, DHCP/MAC) y producto antivirus | Consolidado rápido: identidad de hardware, carga CPU/RAM, pila OSI L3/L2 (interfaz, IP, MAC, gateway, ping gateway) |
 
 ---
 
@@ -245,8 +249,8 @@ Para mantener total transparencia sobre el alcance real de la versión actual, l
 | Interfaz OLED SH1106 (30 FPS, 87 iconos, tema unificado) | **Producción** | `ui/display.py`, `ui/theme.py`, `ui/icons.py`, `splash.py` | SPI0 primario (`DC=24`, `RST=25`, `rotate=2`), fallback I2C `0x3C` y framebuffer virtual |
 | Controles GPIO + Teclado USB (`evdev`) + `stdin` | **Producción** | `ui/input_handler.py`, `ui/keyboard_layouts.py` | Hot-plug automático; distribuciones físicas `LATAM`, `ES` y `US` con AltGr y teclas muertas |
 | Diagnóstico de Switches por Consola Serial | **Producción** | `core/serial_console.py`, `core/plugins.py`, `plugins/switches/` | Solo lectura vía `pyserial` + `netmiko`; 6 perfiles y 7 categorías; requiere Modo USB Normal |
-| Diagnóstico de Endpoints PC vía USB HID | **Producción** | `core/ducky.py`, `plugins/endpoints/hid_windows.py`, `hid_linux.py` | Windows PowerShell y Linux Bash; 5 categorías; teclados inyectados `ES` y `US`; requiere Modo HID |
-| Cambio de Perfiles USB OTG y Aislamiento `usb0` | **Producción** | `core/usb_modes.py` | `MODO_NORMAL`, `MODO_TECLADO_HID_LINUX` (ECM+HID), `MODO_TECLADO_HID_WIN` (RNDIS+HID); requiere reinicio |
+| Diagnóstico de Endpoints PC vía USB HID | **Producción** | `core/ducky.py`, `plugins/endpoints/` (`base.py`, `hid_windows.py`, `hid_linux.py`, `*_probes.py`) | Windows PowerShell 5.1/7 y Linux POSIX `sh`; 9 categorías; teclados inyectados `ES` y `US`; requiere Modo HID |
+| Cambio de Perfiles USB OTG y Aislamiento `usb0` | **Producción** | `core/usb_modes.py` | `MODO_NORMAL`, `MODO_TECLADO_HID_LINUX` (ECM+HID), `MODO_TECLADO_HID_WIN` (RNDIS+HID); apaga el equipo tras configurar |
 | Gestión Wi-Fi e IP local | **Producción** | `core/wifi.py`, `ui/wifi_password_view.py` | `nmcli` / `iwlist` / `wpa_cli`; soporta Open, WEP y WPA/WPA2/WPA3-PSK; **802.1X Enterprise no soportado** |
 | Telemetría de Batería (PiSugar 3) y Sistema | **Producción** | `core/pisugar.py`, `core/plugins.py` | Cascada socket/TCP `8421` → I2C `0x57` → `sysfs` → simulación |
 | Portal Web Móvil, API REST y Códigos QR | **Producción** | `core/web_server.py`, `core/report_renderer.py` | FastAPI + Uvicorn (fallback `http.server` monohilo); reportes almacenados **solo en RAM** |
@@ -278,7 +282,7 @@ Todos los perfiles registrados en `DEFAULT_SWITCH_REGISTRY` soportan las **7 cat
 
 ### Limitaciones Conocidas y Requisitos Operativos
 
-1. **Exclusividad del puerto USB OTG**: en Raspberry Pi Zero 2 W no es posible usar simultáneamente teclado USB / cable consola serial (Host) e inyección HID / red `usb0` (Gadget). Es obligatorio cambiar el perfil en `UTILIDADES → MODO USB` y reiniciar.
+1. **Exclusividad del puerto USB OTG**: en Raspberry Pi Zero 2 W no es posible usar simultáneamente teclado USB / cable consola serial (Host) e inyección HID / red `usb0` (Gadget). Es obligatorio cambiar el perfil en `UTILIDADES → MODO USB` (REI guarda el nuevo `dr_mode` y se apaga de forma segura para arrancar en frío con el perfil seleccionado).
 2. **Persistencia de reportes web**: `REIWebServer` mantiene los reportes **exclusivamente en memoria RAM** (`self._reports`); al reiniciar `rei.service` los informes de sesiones anteriores se limpian.
 3. **Configuración de la API Key de Gemini**: `main.py` lee `config/settings.json` y pasa `gemini.api_key` explícitamente a `GeminiDiagnosticAnalyzer`. Por ello, definir únicamente la variable de entorno `GEMINI_API_KEY` **no** autentica cuando se ejecuta `main.py`; la clave debe colocarse en `config/settings.json`.
 4. **Redes Wi-Fi corporativas 802.1X**: el gestor detecta redes `802.1X / EAP / Enterprise` y bloquea el intento de conexión PSK simple mostrando el aviso `RED 802.1X`.
@@ -288,7 +292,7 @@ Todos los perfiles registrados en `DEFAULT_SWITCH_REGISTRY` soportan las **7 cat
 
 ### Cambio de Interfaz USB: Gadget Compuesto (Host, HID + RNDIS y HID + ECM)
 
-La Raspberry Pi Zero 2 W dispone de un único puerto USB OTG gestionado por `core/usb_modes.py` mediante `dwc2`, `libcomposite` y `configfs`. Cada cambio actualiza `/boot/firmware/config.txt` (en la región sin filtro), regenera `/usr/local/bin/usb_gadget.sh`, gestiona `usb_gadget.service` y dispara un reinicio automático seguro del sistema para aplicar `dr_mode`.
+La Raspberry Pi Zero 2 W dispone de un único puerto USB OTG gestionado por `core/usb_modes.py` mediante `dwc2`, `libcomposite` y `configfs`. Cada cambio actualiza `/boot/firmware/config.txt` (en la región sin filtro), regenera `/usr/local/bin/usb_gadget.sh`, gestiona `usb_gadget.service`, sincroniza el disco (`os.sync()`) y dispara un apagado automático seguro (`execute_system_poweroff()`) para que el nuevo `dr_mode` y los descriptores USB inicien limpios al volver a encender.
 
 Perfiles disponibles desde `UTILIDADES → MODO USB`:
 
@@ -574,7 +578,7 @@ Variables de simulación soportadas:
 
 #### 2. Suite de Pruebas Unitarias
 
-El repositorio cuenta con **69 pruebas unitarias** distribuidas en 5 módulos bajo `tests/`:
+El repositorio cuenta con **80 pruebas unitarias** distribuidas en 6 módulos bajo `tests/`:
 
 ```bash
 # Ejecutar toda la suite desde la raíz del repositorio
@@ -586,6 +590,7 @@ cd ~/rei && .venv/bin/python -m unittest discover -s tests -v
 
 | Archivo de Prueba | Cobertura |
 |---|---|
+| `tests/test_endpoints_hid.py` | Contrato de 9 categorías de endpoints (`EndpointCategory`), timeouts 25s/30s, menú OLED, iconos 20x20, generadores PowerShell/POSIX `sh`, `StoredReport`, reporte HTML móvil, heurística IA y ejecución real de los 9 scripts Linux |
 | `tests/test_serial_console.py` | Limpieza ANSI, validación ASCII anti-ruido de baudrate, clasificación de prompts, auto-baud, recuperación de `Translating "..."`, banners largos y escenarios mock |
 | `tests/test_switch_cisco.py` | Contrato base `ISwitchProfile`, `FindingsCollector`, esquema `switch_audit` v2, truncado/fallbacks, sanitización de credenciales y parsers Cisco IOS para las 7 categorías |
 | `tests/test_switch_hpe_tplink.py` | Perfiles TP-Link JetStream, HPE ArubaOS-CX, HPE ArubaOS-Switch y HPE Comware (comandos, paginación, parsers y hallazgos) |
@@ -709,8 +714,11 @@ rei/
 ├── plugins/
 │   ├── endpoints/
 │   │   ├── __init__.py
-│   │   ├── hid_linux.py             # Generador Bash + plugin HID para endpoints Linux
-│   │   └── hid_windows.py           # Generador PowerShell + plugin HID para endpoints Windows
+│   │   ├── base.py                  # Contrato EndpointCategory (9 categorías), timeouts y BaseEndpointHIDPlugin
+│   │   ├── hid_linux.py             # Generador POSIX sh + plugin HID para endpoints Linux
+│   │   ├── hid_windows.py           # Generador PowerShell + plugin HID para endpoints Windows
+│   │   ├── linux_probes.py          # Sondas Linux (Rendimiento, Estabilidad, Almacenamiento, Periféricos, Dominio, General)
+│   │   └── windows_probes.py        # Sondas Windows PowerShell 5.1/7 para las categorías especializadas y General
 │   └── switches/
 │       ├── __init__.py              # SwitchProfileRegistry y registro de perfiles por defecto
 │       ├── base.py                  # Contrato ISwitchProfile, categorías y esquema switch_audit v2
@@ -725,7 +733,7 @@ rei/
 │   ├── __init__.py
 │   ├── console_auth_view.py         # Vista de credenciales de consola serial por teclado USB
 │   ├── display.py                   # ScreenManager y vistas (Hero, Detail, Telemetry, Notice, QR, etc.)
-│   ├── icons.py                     # IconRenderer (librería de 87 iconos/alias 20x20 monocromáticos)
+│   ├── icons.py                     # IconRenderer (librería de 96 iconos/alias 20x20 monocromáticos)
 │   ├── input_handler.py             # GPIOInputHandler (gpiozero) y USBKeyboardListener (evdev/stdin)
 │   ├── keyboard_layouts.py          # Detección de layout y mapas scancode LATAM / ES / US
 │   ├── keyboard_view.py             # Teclado virtual matricial 4x10 para joystick (VirtualKeyboardInputView)
@@ -733,6 +741,7 @@ rei/
 │   └── wifi_password_view.py        # Vista de contraseña Wi-Fi por teclado físico USB
 ├── tests/
 │   ├── __init__.py
+│   ├── test_endpoints_hid.py        # Pruebas E2E, contrato y ejecución real de los 9 diagnósticos HID de endpoints
 │   ├── test_serial_console.py       # Pruebas de transporte serial, auto-baud y detección pasiva
 │   ├── test_switch_cisco.py         # Pruebas de contrato base y parsers Cisco IOS (7 categorías)
 │   ├── test_switch_flow.py          # Pruebas E2E del flujo serial, auth, IA y renderizado HTML

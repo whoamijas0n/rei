@@ -39,11 +39,12 @@ from core.plugins import (
     WiFiSavedListPlugin,
     WiFiScanPlugin,
     WindowsRNDISPlugin,
-    execute_system_reboot,
+    execute_system_poweroff,
 )
 from core.usb_modes import USBMode, USBModeManager
 from core.web_server import REIWebServer
 from core.wifi import WiFiManager
+from plugins.endpoints.base import ENDPOINT_AUDIT_KEYS, ENDPOINT_MENU_CATEGORIES
 from plugins.endpoints.hid_linux import LinuxHIDPlugin
 from plugins.endpoints.hid_windows import WindowsHIDPlugin
 from plugins.switches import DEFAULT_SWITCH_REGISTRY, SWITCH_MENU_CATEGORIES
@@ -386,10 +387,21 @@ class REIApp:
                 payload: Dict[str, Any] = {
                     "device_kind": result.metadata.get("device_kind", "ENDPOINT"),
                     "os_type": result.metadata.get("os_type") or getattr(stored_report, "os_type", "PC"),
-                    "category": result.metadata.get("category_label") or result.summary,
+                    "category": (
+                        result.metadata.get("category")
+                        or getattr(stored_report, "category", None)
+                        or result.metadata.get("category_label")
+                        or result.summary
+                    ),
+                    "category_label": result.metadata.get("category_label") or result.summary,
                     "hostname": result.metadata.get("hostname") or getattr(stored_report, "hostname", "Host Remoto"),
                     "telemetry": telemetry_obj,
                 }
+                if stored_report:
+                    for audit_key in ENDPOINT_AUDIT_KEYS:
+                        audit_block = getattr(stored_report, audit_key, None)
+                        if isinstance(audit_block, dict) and audit_block:
+                            payload[audit_key] = audit_block
                 if switch_audit_obj:
                     payload["switch_audit"] = switch_audit_obj
 
@@ -656,7 +668,7 @@ class REIApp:
     # =========================================================================
 
     def _switch_usb_mode(self, target_mode: USBMode) -> None:
-        """Switches USB controller profile, displays status and automatically reboots."""
+        """Cambia el perfil del controlador USB, muestra el estado y apaga el equipo."""
         if target_mode == USBMode.NORMAL:
             title = "MODO NORMAL"
         elif target_mode == USBMode.HID_WINDOWS:
@@ -672,15 +684,23 @@ class REIApp:
             try:
                 success, msg = self.usb_manager.set_mode(target_mode)
                 if success:
-                    progress_view.set_progress("Reiniciando en 3s...", 0.8)
+                    progress_view.set_progress("Apagando en 3s...", 0.8)
                     time.sleep(1.0)
                     progress_view.set_completed(
                         success=True,
                         summary="Modo USB actualizado",
-                        details=["Gadget configurado correctamente.", "Reiniciando sistema..."],
+                        details=[f"{title} configurado.", "Apagando sistema..."],
                     )
                     time.sleep(2.0)
-                    execute_system_reboot()
+                    pwr_ok, pwr_msg = execute_system_poweroff()
+                    if not pwr_ok:
+                        logger.error(f"Error apagando sistema tras cambio a {target_mode}: {pwr_msg}")
+                        formatted = format_oled_error(pwr_msg, fallback_title="ERROR APAGADO")
+                        progress_view.set_completed(
+                            success=False,
+                            summary=formatted.title,
+                            details=formatted.lines,
+                        )
                 else:
                     formatted = format_oled_error(msg, fallback_title="ERROR MODO USB")
                     progress_view.set_completed(
@@ -1672,19 +1692,12 @@ class REIApp:
         # ----------------------------------------------------
         def create_category_deck(os_type: str, layout: str) -> HeroCardDeckView:
             deck = HeroCardDeckView("TIPO PROBLEMA")
-            categories = [
-                ("RED / CONEXION", "NETWORK"),
-                ("ANALISIS HARDWARE", "HARDWARE"),
-                ("ANALISIS MALWARE", "MALWARE"),
-                ("OTROS PROBLEMAS", "OTROS"),
-                ("ANALISIS COMPLETO", "COMPLETO"),
-            ]
-            for cat_name, icon in categories:
+            for cat_token, menu_title, icon_name in ENDPOINT_MENU_CATEGORIES:
                 deck.add_card(
                     HeroCard(
-                        title=cat_name,
-                        icon_name=icon,
-                        on_select=lambda c=cat_name: self._start_endpoint_diagnostic(os_type, layout, c),
+                        title=menu_title,
+                        icon_name=icon_name,
+                        on_select=lambda c=cat_token: self._start_endpoint_diagnostic(os_type, layout, c),
                     )
                 )
             return deck

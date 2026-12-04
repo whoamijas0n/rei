@@ -155,6 +155,25 @@ _SVG_PATHS: Dict[str, str] = {
         '<line x1="19" y1="12" x2="5" y2="12"/>'
         '<polyline points="12 19 5 12 12 5"/>'
     ),
+    "gauge": (
+        '<path d="M12 14l4-4"/>'
+        '<path d="M3.34 19a10 10 0 1 1 17.32 0"/>'
+    ),
+    "usb": (
+        '<circle cx="10" cy="7" r="1"/>'
+        '<circle cx="4" cy="20" r="1"/>'
+        '<path d="M4.7 19.3 19 5"/>'
+        '<path d="m21 3-3 1 2 2Z"/>'
+        '<path d="M9.26 7.68 5 12l2 5"/>'
+        '<path d="m10 14 5 2 3.5-3.5"/>'
+        '<path d="m18 12 1-1 1 1-1 1Z"/>'
+    ),
+    "users": (
+        '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>'
+        '<circle cx="9" cy="7" r="4"/>'
+        '<path d="M22 21v-2a4 4 0 0 0-3-3.87"/>'
+        '<path d="M16 3.13a4 4 0 0 1 0 7.75"/>'
+    ),
 }
 
 
@@ -217,12 +236,23 @@ def _status_meta(raw_status: Any) -> Tuple[str, str, str]:
 def _format_category(raw_category: str) -> str:
     """Convierte la categoría en etiqueta legible con capitalización natural."""
     mapping = {
-        "COMPLETO": "Auditoría completa",
+        "GENERAL": "Análisis general",
+        "ANALISIS GENERAL": "Análisis general",
+        "COMPLETO": "Análisis general",
+        "ANALISIS COMPLETO": "Análisis general",
         "RED": "Diagnóstico de red",
+        "RED / CONEXION": "Diagnóstico de red",
+        "RENDIMIENTO": "Rendimiento y recursos",
+        "ESTABILIDAD": "Estabilidad y fallos",
+        "ESTAB. / FALLOS": "Estabilidad y fallos",
         "HARDWARE": "Auditoría de hardware",
+        "ANALISIS HARDWARE": "Auditoría de hardware",
+        "ALMACENAMIENTO": "Almacenamiento y disco",
+        "PERIFERICOS": "Periféricos e impresión",
+        "DOMINIO": "Dominio y sesión",
+        "DOMINIO Y SESION": "Dominio y sesión",
         "MALWARE": "Seguridad y amenazas",
-        "LOGS": "Registros del sistema",
-        "GENERAL": "Problemas generales",
+        "ANALISIS MALWARE": "Seguridad y amenazas",
         "PROBLEMAS GENERALES": "Problemas generales",
         "MAC_TABLE": "Tabla de direcciones MAC",
         "POE": "PoE y energía",
@@ -568,6 +598,11 @@ def _build_vitals(
     malware_audit: Dict[str, Any],
     telemetry: Dict[str, Any],
     switch_audit: Optional[Dict[str, Any]] = None,
+    performance_audit: Optional[Dict[str, Any]] = None,
+    stability_audit: Optional[Dict[str, Any]] = None,
+    storage_audit: Optional[Dict[str, Any]] = None,
+    peripherals_audit: Optional[Dict[str, Any]] = None,
+    domain_audit: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
     """Construye hasta 4 indicadores vitales clave según los datos reales del informe."""
     if isinstance(switch_audit, dict) and switch_audit:
@@ -576,6 +611,230 @@ def _build_vitals(
             return sw_tiles
 
     tiles: List[str] = []
+
+    # 0. Fichas vitales especializadas para las nuevas categorías de endpoints
+    if isinstance(performance_audit, dict) and performance_audit:
+        cpu_p = _safe_float(performance_audit.get("cpu_percent"))
+        ram_p = _safe_float(performance_audit.get("ram_percent"))
+        swp_p = _safe_float(performance_audit.get("swap_percent"))
+        up_h = _safe_float(performance_audit.get("uptime_hours"))
+        if cpu_p is not None:
+            tone = "crit" if cpu_p > 90 else ("warn" if cpu_p > 75 else "ok")
+            cores_lbl = performance_audit.get("cpu_cores", "?")
+            plan_lbl = performance_audit.get("power_plan", "N/A")
+            tiles.append(
+                '<div class="vital-tile">'
+                f'<div class="vital-head"><span class="vital-label">{svg_icon("gauge", 15)} Carga CPU</span>'
+                f'<span class="vital-num tone-{tone}">{cpu_p:g}%</span></div>'
+                f"{_meter(cpu_p, tone)}"
+                f'<div class="vital-sub">{_esc(f"{cores_lbl} núcleos · Plan: {plan_lbl}")}</div>'
+                "</div>"
+            )
+        if ram_p is not None:
+            tone = "crit" if ram_p > 90 else ("warn" if ram_p > 80 else "ok")
+            r_used = performance_audit.get("ram_used_gb", "?")
+            r_tot = performance_audit.get("ram_total_gb", "?")
+            tiles.append(
+                '<div class="vital-tile">'
+                f'<div class="vital-head"><span class="vital-label">{svg_icon("memory", 15)} Memoria RAM</span>'
+                f'<span class="vital-num tone-{tone}">{ram_p:g}%</span></div>'
+                f"{_meter(ram_p, tone)}"
+                f'<div class="vital-sub">{_esc(f"{r_used} / {r_tot} GB")}</div>'
+                "</div>"
+            )
+        if swp_p is not None:
+            tone = "crit" if swp_p > 85 else ("warn" if swp_p > 50 else "ok")
+            s_used = performance_audit.get("swap_used_mb", 0)
+            s_tot = performance_audit.get("swap_total_mb", 0)
+            tiles.append(
+                '<div class="vital-tile">'
+                f'<div class="vital-head"><span class="vital-label">{svg_icon("drive", 15)} Swap / PageFile</span>'
+                f'<span class="vital-num tone-{tone}">{swp_p:g}%</span></div>'
+                f"{_meter(swp_p, tone)}"
+                f'<div class="vital-sub">{_esc(f"{s_used} / {s_tot} MB")}</div>'
+                "</div>"
+            )
+        if up_h is not None:
+            up_tone = "warn" if up_h > 336 else "ok"
+            st_cnt = performance_audit.get("startup_count", 0)
+            tiles.append(
+                '<div class="vital-tile">'
+                f'<div class="vital-head"><span class="vital-label">{svg_icon("clock", 15)} Uptime</span>'
+                f'{_pill("Reiniciar" if up_h > 336 else "Normal", up_tone)}</div>'
+                f'<div class="vital-primary">{up_h:g} h</div>'
+                f'<div class="vital-sub">{_esc(f"Inicio auto: {st_cnt} elementos")}</div>'
+                "</div>"
+            )
+        return tiles[:4]
+
+    if isinstance(stability_audit, dict) and stability_audit:
+        bsod = int(_safe_float(stability_audit.get("bsod_count")) or 0)
+        unexp = int(_safe_float(stability_audit.get("unexpected_shutdowns")) or 0)
+        crashes = len(stability_audit.get("app_crashes") or []) + len(stability_audit.get("coredumps") or [])
+        drvs = len(stability_audit.get("driver_errors") or [])
+        svcs = len(stability_audit.get("failed_services") or [])
+        reb = bool(stability_audit.get("reboot_pending", False))
+        tiles.append(
+            '<div class="vital-tile">'
+            f'<div class="vital-head"><span class="vital-label">{svg_icon("diagnosis", 15)} BSOD / Apagados</span>'
+            f'{_pill("Crítico" if (bsod + unexp) > 0 else "Limpio", "crit" if (bsod + unexp) > 0 else "ok")}</div>'
+            f'<div class="vital-primary">{bsod + unexp}</div>'
+            f'<div class="vital-sub">Últimos 7 días / arranque actual</div>'
+            "</div>"
+        )
+        tiles.append(
+            '<div class="vital-tile">'
+            f'<div class="vital-head"><span class="vital-label">{svg_icon("warn", 15)} Crashes Apps</span>'
+            f'{_pill("Atención" if crashes > 0 else "Estable", "warn" if crashes > 0 else "ok")}</div>'
+            f'<div class="vital-primary">{crashes}</div>'
+            f'<div class="vital-sub">Cierres forzados y coredumps</div>'
+            "</div>"
+        )
+        tiles.append(
+            '<div class="vital-tile">'
+            f'<div class="vital-head"><span class="vital-label">{svg_icon("terminal", 15)} Serv. / Drivers</span>'
+            f'{_pill("Revisar" if (svcs + drvs) > 0 else "OK", "warn" if (svcs + drvs) > 0 else "ok")}</div>'
+            f'<div class="vital-primary">{svcs} / {drvs}</div>'
+            f'<div class="vital-sub">Servicios caídos / errores PnP</div>'
+            "</div>"
+        )
+        tiles.append(
+            '<div class="vital-tile">'
+            f'<div class="vital-head"><span class="vital-label">{svg_icon("clock", 15)} Reinicio</span>'
+            f'{_pill("Pendiente" if reb else "Al día", "warn" if reb else "ok")}</div>'
+            f'<div class="vital-primary">{"Requerido" if reb else "No requerido"}</div>'
+            f'<div class="vital-sub">Estado de actualizaciones SO</div>'
+            "</div>"
+        )
+        return tiles[:4]
+
+    if isinstance(storage_audit, dict) and storage_audit:
+        vols = storage_audit.get("volumes") if isinstance(storage_audit.get("volumes"), list) else []
+        inodes = storage_audit.get("inodes") if isinstance(storage_audit.get("inodes"), list) else []
+        heavy = storage_audit.get("heavy_folders") if isinstance(storage_audit.get("heavy_folders"), list) else []
+        d_errs = storage_audit.get("disk_errors") if isinstance(storage_audit.get("disk_errors"), list) else []
+        if vols and isinstance(vols[0], dict):
+            v0 = vols[0]
+            u_pct = _safe_float(v0.get("use_pct"))
+            if u_pct is None and v0.get("free_pct") is not None:
+                u_pct = max(0.0, 100.0 - (_safe_float(v0.get("free_pct")) or 0.0))
+            u_pct = u_pct or 0.0
+            v_tone = "crit" if u_pct >= 95 else ("warn" if u_pct >= 85 else "ok")
+            v_lbl = v0.get("mount") or v0.get("drive") or "/"
+            v_free = v0.get("free_gb", "?")
+            v_size = v0.get("size_gb", "?")
+            tiles.append(
+                '<div class="vital-tile">'
+                f'<div class="vital-head"><span class="vital-label">{svg_icon("drive", 15)} Vol. {_esc(v_lbl)}</span>'
+                f'<span class="vital-num tone-{v_tone}">{u_pct:g}%</span></div>'
+                f"{_meter(u_pct, v_tone)}"
+                f'<div class="vital-sub">{_esc(f"Libre: {v_free} GB de {v_size} GB")}</div>'
+                "</div>"
+            )
+        if heavy and isinstance(heavy[0], dict):
+            h0 = heavy[0]
+            h0_mb = h0.get("size_mb", 0)
+            h0_lbl = h0.get("label") or h0.get("path") or "Carpeta"
+            tiles.append(
+                '<div class="vital-tile">'
+                f'<div class="vital-head"><span class="vital-label">{svg_icon("inbox", 15)} Carpeta mayor</span>'
+                f'{_pill(f"{h0_mb} MB", "info")}</div>'
+                f'<div class="vital-primary">{_esc(h0_lbl)}</div>'
+                f'<div class="vital-sub">{_esc(f"{len(heavy)} carpeta(s) pesadas detectadas")}</div>'
+                "</div>"
+            )
+        if inodes and isinstance(inodes[0], dict):
+            i_max = max((_safe_float(i.get("iuse_pct")) or 0.0) for i in inodes if isinstance(i, dict))
+            i_tone = "crit" if i_max >= 95 else ("warn" if i_max >= 85 else "ok")
+            tiles.append(
+                '<div class="vital-tile">'
+                f'<div class="vital-head"><span class="vital-label">{svg_icon("layers", 15)} Inodos máx.</span>'
+                f'<span class="vital-num tone-{i_tone}">{i_max:g}%</span></div>'
+                f"{_meter(i_max, i_tone)}"
+                f'<div class="vital-sub">Saturación de tabla de inodos</div>'
+                "</div>"
+            )
+        tiles.append(
+            '<div class="vital-tile">'
+            f'<div class="vital-head"><span class="vital-label">{svg_icon("warn", 15)} Salud FS / I/O</span>'
+            f'{_pill("Errores" if d_errs else "Íntegro", "crit" if d_errs else "ok")}</div>'
+            f'<div class="vital-primary">{len(d_errs)} evento(s)</div>'
+            f'<div class="vital-sub">Errores de disco y sistema de archivos</div>'
+            "</div>"
+        )
+        return tiles[:4]
+
+    if isinstance(peripherals_audit, dict) and peripherals_audit:
+        sp_ok = bool(peripherals_audit.get("spooler_running", False))
+        printers = peripherals_audit.get("printers") if isinstance(peripherals_audit.get("printers"), list) else []
+        jobs = peripherals_audit.get("print_jobs") if isinstance(peripherals_audit.get("print_jobs"), list) else []
+        usbs = peripherals_audit.get("usb_devices") if isinstance(peripherals_audit.get("usb_devices"), list) else []
+        pnp_e = peripherals_audit.get("pnp_errors") if isinstance(peripherals_audit.get("pnp_errors"), list) else []
+        sp_svc = peripherals_audit.get("spooler_service", "Spooler")
+        tiles.append(
+            '<div class="vital-tile">'
+            f'<div class="vital-head"><span class="vital-label">{svg_icon("printer", 15)} Impresión</span>'
+            f'{_pill("Activo" if sp_ok else "Detenido", "ok" if sp_ok else ("crit" if printers else "info"))}</div>'
+            f'<div class="vital-primary">{len(printers)} impresora(s)</div>'
+            f'<div class="vital-sub">{_esc(f"Servicio: {sp_svc} · {len(jobs)} en cola")}</div>'
+            "</div>"
+        )
+        tiles.append(
+            '<div class="vital-tile">'
+            f'<div class="vital-head"><span class="vital-label">{svg_icon("usb", 15)} Dispositivos USB</span>'
+            f'{_pill(f"{len(pnp_e)} err" if pnp_e else "OK", "warn" if pnp_e else "ok")}</div>'
+            f'<div class="vital-primary">{len(usbs)} conectados</div>'
+            f'<div class="vital-sub">Enumeración bus USB / PnP</div>'
+            "</div>"
+        )
+        aud = peripherals_audit.get("audio_devices") if isinstance(peripherals_audit.get("audio_devices"), list) else []
+        cams = peripherals_audit.get("cameras") if isinstance(peripherals_audit.get("cameras"), list) else []
+        disps = peripherals_audit.get("displays") if isinstance(peripherals_audit.get("displays"), list) else []
+        tiles.append(
+            '<div class="vital-tile">'
+            f'<div class="vital-head"><span class="vital-label">{svg_icon("monitor", 15)} Multimedia</span>'
+            f'{_pill("Detectado" if (aud or disps) else "Revisar", "ok" if (aud or disps) else "warn")}</div>'
+            f'<div class="vital-primary">{len(aud)} Aud · {len(cams)} Cam</div>'
+            f'<div class="vital-sub">{_esc(f"{len(disps)} pantalla(s) activas")}</div>'
+            "</div>"
+        )
+        return tiles[:4]
+
+    if isinstance(domain_audit, dict) and domain_audit:
+        ident = domain_audit.get("identity") if isinstance(domain_audit.get("identity"), dict) else {}
+        direc = domain_audit.get("directory") if isinstance(domain_audit.get("directory"), dict) else {}
+        tsync = domain_audit.get("time_sync") if isinstance(domain_audit.get("time_sync"), dict) else {}
+        drives = domain_audit.get("mapped_drives") if isinstance(domain_audit.get("mapped_drives"), list) else []
+        certs = domain_audit.get("expiring_certs") if isinstance(domain_audit.get("expiring_certs"), list) else []
+        tmp_p = bool(ident.get("temp_profile", False))
+        ntp_ok = bool(tsync.get("synchronized", False))
+        tiles.append(
+            '<div class="vital-tile">'
+            f'<div class="vital-head"><span class="vital-label">{svg_icon("users", 15)} Sesión</span>'
+            f'{_pill("Perfil TEMP" if tmp_p else "Normal", "crit" if tmp_p else "ok")}</div>'
+            f'<div class="vital-primary">{_esc(ident.get("username") or "Usuario")}</div>'
+            f'<div class="vital-sub">{_esc(direc.get("domain_name") or "Workgroup")}</div>'
+            "</div>"
+        )
+        ntp_src = tsync.get("source", "N/A")
+        tiles.append(
+            '<div class="vital-tile">'
+            f'<div class="vital-head"><span class="vital-label">{svg_icon("clock", 15)} Reloj NTP</span>'
+            f'{_pill("Sincronizado" if ntp_ok else "Sin sync", "ok" if ntp_ok else ("crit" if direc.get("domain_joined") else "warn"))}</div>'
+            f'<div class="vital-primary">{_esc(tsync.get("timezone") or "N/A")}</div>'
+            f'<div class="vital-sub">{_esc(f"Fuente: {ntp_src}")}</div>'
+            "</div>"
+        )
+        disc_d = [d for d in drives if isinstance(d, dict) and d.get("accessible") is False]
+        tiles.append(
+            '<div class="vital-tile">'
+            f'<div class="vital-head"><span class="vital-label">{svg_icon("drive", 15)} Unidades Red</span>'
+            f'{_pill(f"{len(disc_d)} caídas" if disc_d else "OK", "warn" if disc_d else "ok")}</div>'
+            f'<div class="vital-primary">{len(drives)} mapeadas</div>'
+            f'<div class="vital-sub">{_esc(f"Certificados por vencer: {len(certs)}")}</div>'
+            "</div>"
+        )
+        return tiles[:4]
 
     # 1. CPU
     cpu_info = hw_audit.get("cpu", {}) if isinstance(hw_audit.get("cpu"), dict) else {}
@@ -1513,6 +1772,641 @@ def _render_security_section(malware_audit: Dict[str, Any]) -> str:
                     <h3>Artefactos temporales recientes</h3>
                 </div>
                 {art_html}
+            </div>
+        </div>
+    </section>
+    """
+
+
+def _render_limited_banner(limited_checks: Any) -> str:
+    """Muestra un aviso discreto si ciertas sondas requirieron permisos elevados."""
+    items = [str(x).strip() for x in (limited_checks or []) if str(x).strip()] if isinstance(limited_checks, list) else []
+    if not items:
+        return ""
+    joined = ", ".join(items)
+    return (
+        '<div class="clean-state" style="margin-top:10px">'
+        f'{svg_icon("info", 15)} <span>Sondas acotadas por permisos/tiempo: {_esc(joined)}</span>'
+        "</div>"
+    )
+
+
+def _render_performance_section(perf_audit: Dict[str, Any]) -> str:
+    """Renderiza el informe detallado de rendimiento, procesos, arranque y paginación."""
+    if not isinstance(perf_audit, dict) or not perf_audit:
+        return ""
+
+    cpu_pct = _safe_float(perf_audit.get("cpu_percent")) or 0.0
+    ram_pct = _safe_float(perf_audit.get("ram_percent")) or 0.0
+    swp_pct = _safe_float(perf_audit.get("swap_percent")) or 0.0
+    up_h = _safe_float(perf_audit.get("uptime_hours")) or 0.0
+    l1 = perf_audit.get("load_1m")
+    l5 = perf_audit.get("load_5m")
+    l15 = perf_audit.get("load_15m")
+
+    summary_rows = [
+        _kv_row("Tiempo encendido", f"<strong>{up_h:g} horas</strong> ({_esc(perf_audit.get('last_boot') or 'N/A')})"),
+        _kv_row("Carga CPU / Núcleos", f"<strong>{cpu_pct:g}%</strong> ({_esc(perf_audit.get('cpu_cores') or '?')} núcleos)"),
+        _kv_row("Memoria RAM", f"<strong>{ram_pct:g}%</strong> ({_esc(perf_audit.get('ram_used_gb', '?'))} / {_esc(perf_audit.get('ram_total_gb', '?'))} GB)"),
+        _kv_row("Swap / PageFile", f"<strong>{swp_pct:g}%</strong> ({_esc(perf_audit.get('swap_used_mb', 0))} / {_esc(perf_audit.get('swap_total_mb', 0))} MB)"),
+        _kv_row("Plan de energía", f"<strong>{_esc(perf_audit.get('power_plan') or 'N/A')}</strong>"),
+        _kv_row("Elementos en inicio", f"<strong>{_esc(perf_audit.get('startup_count', 0))}</strong>"),
+    ]
+    if l1 is not None:
+        summary_rows.append(_kv_row("Load Average (1/5/15m)", f"<code>{_esc(l1)} / {_esc(l5)} / {_esc(l15)}</code>"))
+    boot_t = str(perf_audit.get("boot_time") or "")
+    if boot_t and boot_t != "N/A":
+        summary_rows.append(_kv_row("Tiempo de arranque", f"<strong>{_esc(boot_t)}</strong>"))
+
+    def _proc_list_html(items: Any, empty_msg: str) -> str:
+        if not isinstance(items, list) or not items:
+            return f'<div class="clean-state">{svg_icon("info", 15)} <span>{_esc(empty_msg)}</span></div>'
+        rows: List[str] = []
+        for p in items:
+            if not isinstance(p, dict):
+                continue
+            p_nm = _esc(p.get("name") or "proc")
+            p_pid = _esc(p.get("pid", "?"))
+            p_cpu = _esc(p.get("cpu", 0))
+            p_ram = _esc(p.get("ram_mb", 0))
+            rows.append(
+                '<li class="entry-item">'
+                f'<div><strong>{p_nm}</strong> {_pill(f"PID {p_pid}", "neutral")}</div>'
+                f'<div class="muted">CPU: <strong>{p_cpu}</strong> · RAM: <strong>{p_ram} MB</strong></div>'
+                "</li>"
+            )
+        return f'<ul class="entry-list">{"".join(rows)}</ul>' if rows else f'<div class="clean-state">{_esc(empty_msg)}</div>'
+
+    top_cpu_html = _proc_list_html(perf_audit.get("top_cpu_procs"), "Sin datos de procesos por CPU.")
+    top_ram_html = _proc_list_html(perf_audit.get("top_ram_procs"), "Sin datos de procesos por RAM.")
+
+    startup_items = perf_audit.get("startup_items") if isinstance(perf_audit.get("startup_items"), list) else []
+    if startup_items:
+        st_rows: List[str] = []
+        for it in startup_items:
+            if not isinstance(it, dict):
+                continue
+            st_rows.append(
+                '<li class="entry-item">'
+                f'<div><strong>{_esc(it.get("name") or "Inicio")}</strong></div>'
+                f'<div class="entry-path">{_copy_code(it.get("command") or "")}</div>'
+                "</li>"
+            )
+        startup_html = f'<ul class="entry-list">{"".join(st_rows)}</ul>'
+    else:
+        startup_html = f'<div class="clean-state">{svg_icon("check", 15)} <span>Sin programas pesados registrados en el arranque.</span></div>'
+
+    slow_units = perf_audit.get("slow_boot_units") if isinstance(perf_audit.get("slow_boot_units"), list) else []
+    zomb = int(_safe_float(perf_audit.get("zombie_procs")) or 0)
+    iow = int(_safe_float(perf_audit.get("io_wait_procs")) or 0)
+    oom = int(_safe_float(perf_audit.get("oom_kills_recent")) or 0)
+    health_rows = [
+        _kv_row("Procesos zombi (Z)", _pill(str(zomb), "warn" if zomb > 0 else "ok")),
+        _kv_row("Bloqueados en I/O (D)", _pill(str(iow), "warn" if iow >= 3 else "ok")),
+        _kv_row("Eventos OOM-Killer", _pill(str(oom), "crit" if oom > 0 else "ok")),
+    ]
+    if slow_units:
+        joined_u = ", ".join(str(u) for u in slow_units[:5])
+        health_rows.append(_kv_row("Servicios lentos al boot", f"<code>{_esc(joined_u)}</code>"))
+
+    return f"""
+    <section id="sec-rendimiento" class="section">
+        <div class="section-head">
+            <div class="section-title-group">
+                <span class="section-icon">{svg_icon("gauge", 18)}</span>
+                <div>
+                    <h2>Rendimiento y cuellos de botella</h2>
+                    <p class="section-desc">Procesos con mayor consumo, paginación, arranque y presión del sistema</p>
+                </div>
+            </div>
+        </div>
+        <div class="identity-box">
+            <dl class="kv-grid kv-two-col">
+                {"".join(summary_rows)}
+            </dl>
+            {_render_limited_banner(perf_audit.get("limited_checks"))}
+        </div>
+        <div class="subsystem-grid">
+            <div class="subpanel">
+                <div class="subpanel-head">
+                    <span class="subpanel-icon">{svg_icon("cpu", 16)}</span>
+                    <h3>Top procesos por CPU</h3>
+                </div>
+                {top_cpu_html}
+            </div>
+            <div class="subpanel">
+                <div class="subpanel-head">
+                    <span class="subpanel-icon">{svg_icon("memory", 16)}</span>
+                    <h3>Top procesos por RAM</h3>
+                </div>
+                {top_ram_html}
+            </div>
+            <div class="subpanel">
+                <div class="subpanel-head">
+                    <span class="subpanel-icon">{svg_icon("clock", 16)}</span>
+                    <h3>Inicio automático</h3>
+                </div>
+                {startup_html}
+            </div>
+            <div class="subpanel">
+                <div class="subpanel-head">
+                    <span class="subpanel-icon">{svg_icon("diagnosis", 16)}</span>
+                    <h3>Salud de procesos y arranque</h3>
+                </div>
+                <dl class="kv-grid">{"".join(health_rows)}</dl>
+            </div>
+        </div>
+    </section>
+    """
+
+
+def _render_stability_section(stab_audit: Dict[str, Any]) -> str:
+    """Renderiza el informe de estabilidad: BSOD, apagados, crashes, drivers y servicios."""
+    if not isinstance(stab_audit, dict) or not stab_audit:
+        return ""
+
+    bsod = int(_safe_float(stab_audit.get("bsod_count")) or 0)
+    unexp = int(_safe_float(stab_audit.get("unexpected_shutdowns")) or 0)
+    reb = bool(stab_audit.get("reboot_pending", False))
+    ro_mounts = stab_audit.get("readonly_mounts") if isinstance(stab_audit.get("readonly_mounts"), list) else []
+    failed_svcs = stab_audit.get("failed_services") if isinstance(stab_audit.get("failed_services"), list) else []
+    drv_errs = stab_audit.get("driver_errors") if isinstance(stab_audit.get("driver_errors"), list) else []
+    sys_ev = stab_audit.get("critical_system_events") if isinstance(stab_audit.get("critical_system_events"), list) else []
+    dumps = stab_audit.get("minidumps") if isinstance(stab_audit.get("minidumps"), list) else []
+    app_cr = stab_audit.get("app_crashes") if isinstance(stab_audit.get("app_crashes"), list) else []
+    cdumps = stab_audit.get("coredumps") if isinstance(stab_audit.get("coredumps"), list) else []
+    k_errs = stab_audit.get("kernel_errors") if isinstance(stab_audit.get("kernel_errors"), list) else []
+
+    summary_rows = [
+        _kv_row("Pantallazos azules (BSOD)", _pill(str(bsod), "crit" if bsod > 0 else "ok")),
+        _kv_row("Apagados inesperados", _pill(str(unexp), "crit" if unexp > 0 else "ok")),
+        _kv_row("Servicios fallidos/detenidos", _pill(str(len(failed_svcs)), "warn" if failed_svcs else "ok")),
+        _kv_row("Dispositivos con error", _pill(str(len(drv_errs)), "warn" if drv_errs else "ok")),
+        _kv_row("Reinicio pendiente", _pill("Requerido" if reb else "No", "warn" if reb else "ok")),
+        _kv_row("Montajes solo lectura (ro)", _pill(", ".join(str(m) for m in ro_mounts) if ro_mounts else "Ninguno", "crit" if ro_mounts else "ok")),
+    ]
+
+    crash_items: List[str] = []
+    for d in dumps:
+        if isinstance(d, dict):
+            crash_items.append(
+                f'<li class="alert-item"><div class="alert-item-head">{_pill("Minidump", "crit")} <strong>{_esc(d.get("name"))}</strong></div>'
+                f'<div class="muted">Fecha: {_esc(d.get("date"))}</div></li>'
+            )
+    for ev in sys_ev:
+        if isinstance(ev, dict):
+            ev_id = ev.get("id", "?")
+            crash_items.append(
+                f'<li class="alert-item"><div class="alert-item-head">{_pill(f"Event {ev_id}", "crit")} <strong>{_esc(ev.get("source"))}</strong></div>'
+                f'<div class="alert-item-reason">{_esc(ev.get("date"))} — {_esc(ev.get("message"))}</div></li>'
+            )
+    for ac in app_cr:
+        if isinstance(ac, dict):
+            crash_items.append(
+                f'<li class="entry-item"><div>{_pill("App Crash", "warn")} <strong>{_esc(ac.get("app"))}</strong> <span class="muted">{_esc(ac.get("date"))}</span></div>'
+                f'<div class="muted">{_esc(ac.get("detail"))}</div></li>'
+            )
+    for cd in cdumps:
+        if isinstance(cd, dict):
+            sig = cd.get("signal", "?")
+            crash_items.append(
+                f'<li class="entry-item"><div>{_pill(f"Signal {sig}", "warn")} <strong>{_esc(cd.get("app"))}</strong></div>'
+                f'<div class="muted">{_esc(cd.get("date"))}</div></li>'
+            )
+    crashes_html = (
+        f'<ul class="alert-list">{"".join(crash_items)}</ul>'
+        if crash_items
+        else f'<div class="clean-state">{svg_icon("check", 15)} <span>No se registraron BSOD, apagados abruptos ni cierres críticos recientes.</span></div>'
+    )
+
+    svc_items: List[str] = []
+    for s in failed_svcs:
+        svc_items.append(f'<li class="entry-item"><div>{_pill("Servicio", "warn")} <code>{_esc(s)}</code></div></li>')
+    for de in drv_errs:
+        if isinstance(de, dict):
+            code = de.get("code", "?")
+            svc_items.append(
+                f'<li class="alert-item"><div class="alert-item-head">{_pill(f"Código {code}", "warn")} <strong>{_esc(de.get("name"))}</strong></div>'
+                f'<div class="entry-path">{_copy_code(de.get("device_id") or "")}</div></li>'
+            )
+    svcs_html = (
+        f'<ul class="entry-list">{"".join(svc_items)}</ul>'
+        if svc_items
+        else f'<div class="clean-state">{svg_icon("check", 15)} <span>Todos los servicios y controladores evaluados operan sin fallos.</span></div>'
+    )
+
+    k_html = (
+        '<ul class="entry-list">' + "".join(f'<li class="entry-item"><code>{_esc(line)}</code></li>' for line in k_errs[:8]) + "</ul>"
+        if k_errs
+        else f'<div class="clean-state">{svg_icon("check", 15)} <span>Sin errores críticos de kernel en el arranque actual.</span></div>'
+    )
+
+    return f"""
+    <section id="sec-estabilidad" class="section">
+        <div class="section-head">
+            <div class="section-title-group">
+                <span class="section-icon">{svg_icon("diagnosis", 18)}</span>
+                <div>
+                    <h2>Estabilidad, fallos y registros críticos</h2>
+                    <p class="section-desc">BSOD, reinicios inesperados, crashes de aplicaciones, drivers y servicios caídos</p>
+                </div>
+            </div>
+        </div>
+        <div class="identity-box">
+            <dl class="kv-grid kv-two-col">
+                {"".join(summary_rows)}
+            </dl>
+            {_render_limited_banner(stab_audit.get("limited_checks"))}
+        </div>
+        <div class="subsystem-grid">
+            <div class="subpanel">
+                <div class="subpanel-head">
+                    <span class="subpanel-icon">{svg_icon("warn", 16)}</span>
+                    <h3>Fallos de sistema y aplicaciones</h3>
+                </div>
+                {crashes_html}
+            </div>
+            <div class="subpanel">
+                <div class="subpanel-head">
+                    <span class="subpanel-icon">{svg_icon("terminal", 16)}</span>
+                    <h3>Servicios y controladores</h3>
+                </div>
+                {svcs_html}
+            </div>
+            <div class="subpanel">
+                <div class="subpanel-head">
+                    <span class="subpanel-icon">{svg_icon("file-code", 16)}</span>
+                    <h3>Eventos de kernel / arranque</h3>
+                </div>
+                {k_html}
+            </div>
+        </div>
+    </section>
+    """
+
+
+def _render_storage_section(stor_audit: Dict[str, Any]) -> str:
+    """Renderiza el análisis lógico de almacenamiento: volúmenes, carpetas pesadas, inodos y FS."""
+    if not isinstance(stor_audit, dict) or not stor_audit:
+        return ""
+
+    vols = stor_audit.get("volumes") if isinstance(stor_audit.get("volumes"), list) else []
+    inodes = stor_audit.get("inodes") if isinstance(stor_audit.get("inodes"), list) else []
+    heavy = stor_audit.get("heavy_folders") if isinstance(stor_audit.get("heavy_folders"), list) else []
+    del_open = stor_audit.get("deleted_open_files") if isinstance(stor_audit.get("deleted_open_files"), list) else []
+    bl = stor_audit.get("bitlocker") if isinstance(stor_audit.get("bitlocker"), list) else []
+    d_errs = stor_audit.get("disk_errors") if isinstance(stor_audit.get("disk_errors"), list) else []
+    rb_mb = _safe_float(stor_audit.get("recycle_bin_mb")) or 0.0
+
+    vol_items: List[str] = []
+    for v in vols:
+        if not isinstance(v, dict):
+            continue
+        u_pct = _safe_float(v.get("use_pct"))
+        if u_pct is None and v.get("free_pct") is not None:
+            u_pct = max(0.0, 100.0 - (_safe_float(v.get("free_pct")) or 0.0))
+        u_pct = u_pct or 0.0
+        tone = "crit" if u_pct >= 95 else ("warn" if u_pct >= 85 else "ok")
+        v_name = _esc(v.get("mount") or v.get("drive") or "Volumen")
+        v_fs = _esc(v.get("fs") or "FS")
+        ro_badge = _pill("SOLO LECTURA", "crit") if v.get("readonly") else ""
+        vol_items.append(
+            '<li class="entry-item">'
+            f'<div><strong>{v_name}</strong> {_pill(v_fs, "neutral")} {_pill(f"{u_pct:g}% usado", tone)} {ro_badge}</div>'
+            f"{_meter(u_pct, tone)}"
+            f'<div class="muted">Libre: <strong>{_esc(v.get("free_gb", "?"))} GB</strong> / Total: {_esc(v.get("size_gb", "?"))} GB</div>'
+            "</li>"
+        )
+    vols_html = f'<ul class="entry-list">{"".join(vol_items)}</ul>' if vol_items else '<div class="clean-state">Sin volúmenes reportados.</div>'
+
+    heavy_items: List[str] = []
+    for h in heavy:
+        if not isinstance(h, dict):
+            continue
+        sz = _safe_float(h.get("size_mb")) or 0.0
+        sz_str = f"{sz / 1024:.2f} GB" if sz >= 1024 else f"{sz:g} MB"
+        heavy_items.append(
+            '<li class="entry-item">'
+            f'<div><strong>{_esc(h.get("label") or "Carpeta")}</strong> {_pill(sz_str, "warn" if sz >= 5120 else "info")}</div>'
+            f'<div class="entry-path">{_copy_code(h.get("path") or "")}</div>'
+            "</li>"
+        )
+    if rb_mb > 0:
+        heavy_items.append(f'<li class="entry-item"><div><strong>Papelera de reciclaje</strong> {_pill(f"{rb_mb:g} MB", "info")}</div></li>')
+    heavy_html = (
+        f'<ul class="entry-list">{"".join(heavy_items)}</ul>'
+        if heavy_items
+        else f'<div class="clean-state">{svg_icon("check", 15)} <span>Sin carpetas de consumo elevado detectadas en el perfil.</span></div>'
+    )
+
+    extra_rows: List[str] = []
+    for ino in inodes:
+        if isinstance(ino, dict):
+            ipct = _safe_float(ino.get("iuse_pct")) or 0.0
+            i_tone = "crit" if ipct >= 95 else ("warn" if ipct >= 85 else "ok")
+            extra_rows.append(_kv_row(f"Inodos {ino.get('mount', '/')}", _pill(f"{ipct:g}% ({ino.get('used', 0)}/{ino.get('total', 0)})", i_tone)))
+    for b in bl:
+        if isinstance(b, dict):
+            b_st = str(b.get("status") or "N/A")
+            extra_rows.append(_kv_row(f"BitLocker {b.get('drive', '')}", f"<strong>{_esc(b_st)}</strong> ({_esc(b.get('method') or 'N/A')})"))
+    for df_it in del_open:
+        if isinstance(df_it, dict):
+            df_mb = df_it.get("size_mb", 0)
+            extra_rows.append(
+                _kv_row(
+                    f"Borrado abierto ({df_it.get('proc', 'proc')})",
+                    f'{_pill(f"{df_mb} MB", "warn")} <code>{_esc(df_it.get("path") or "")}</code>',
+                )
+            )
+    extra_html = (
+        f'<dl class="kv-grid">{"".join(extra_rows)}</dl>'
+        if extra_rows
+        else f'<div class="clean-state">{svg_icon("check", 15)} <span>Sin saturación de inodos ni archivos eliminados reteniendo espacio.</span></div>'
+    )
+
+    errs_html = (
+        '<ul class="alert-list">' + "".join(f'<li class="alert-item"><code>{_esc(e)}</code></li>' for e in d_errs[:6]) + "</ul>"
+        if d_errs
+        else f'<div class="clean-state">{svg_icon("check", 15)} <span>Sin errores de disco o sistema de archivos en los registros recientes.</span></div>'
+    )
+
+    return f"""
+    <section id="sec-almacenamiento" class="section">
+        <div class="section-head">
+            <div class="section-title-group">
+                <span class="section-icon">{svg_icon("drive", 18)}</span>
+                <div>
+                    <h2>Almacenamiento y ocupación lógica</h2>
+                    <p class="section-desc">Volúmenes, carpetas con mayor consumo, inodos, cifrado y salud del sistema de archivos</p>
+                </div>
+            </div>
+        </div>
+        <div class="identity-box">
+            {_render_limited_banner(stor_audit.get("limited_checks")) or f'<div class="clean-state">{svg_icon("drive", 15)} <span>Volúmenes evaluados: {len(vols)} · Carpetas principales analizadas: {len(heavy)}</span></div>'}
+        </div>
+        <div class="subsystem-grid">
+            <div class="subpanel">
+                <div class="subpanel-head">
+                    <span class="subpanel-icon">{svg_icon("drive", 16)}</span>
+                    <h3>Particiones y volúmenes</h3>
+                </div>
+                {vols_html}
+            </div>
+            <div class="subpanel">
+                <div class="subpanel-head">
+                    <span class="subpanel-icon">{svg_icon("inbox", 16)}</span>
+                    <h3>Carpetas con mayor uso</h3>
+                </div>
+                {heavy_html}
+            </div>
+            <div class="subpanel">
+                <div class="subpanel-head">
+                    <span class="subpanel-icon">{svg_icon("layers", 16)}</span>
+                    <h3>Inodos, cifrado y archivos abiertos</h3>
+                </div>
+                {extra_html}
+            </div>
+            <div class="subpanel">
+                <div class="subpanel-head">
+                    <span class="subpanel-icon">{svg_icon("warn", 16)}</span>
+                    <h3>Errores de disco y FS</h3>
+                </div>
+                {errs_html}
+            </div>
+        </div>
+    </section>
+    """
+
+
+def _render_peripherals_section(periph_audit: Dict[str, Any]) -> str:
+    """Renderiza el estado de impresoras, colas, dispositivos USB, audio, cámara y pantallas."""
+    if not isinstance(periph_audit, dict) or not periph_audit:
+        return ""
+
+    sp_svc = str(periph_audit.get("spooler_service") or "Spooler")
+    sp_ok = bool(periph_audit.get("spooler_running", False))
+    printers = periph_audit.get("printers") if isinstance(periph_audit.get("printers"), list) else []
+    jobs = periph_audit.get("print_jobs") if isinstance(periph_audit.get("print_jobs"), list) else []
+    usbs = periph_audit.get("usb_devices") if isinstance(periph_audit.get("usb_devices"), list) else []
+    pnp_e = periph_audit.get("pnp_errors") if isinstance(periph_audit.get("pnp_errors"), list) else []
+    usb_ke = periph_audit.get("usb_kernel_errors") if isinstance(periph_audit.get("usb_kernel_errors"), list) else []
+    aud = periph_audit.get("audio_devices") if isinstance(periph_audit.get("audio_devices"), list) else []
+    cams = periph_audit.get("cameras") if isinstance(periph_audit.get("cameras"), list) else []
+    disps = periph_audit.get("displays") if isinstance(periph_audit.get("displays"), list) else []
+
+    pr_rows: List[str] = []
+    for p in printers:
+        if not isinstance(p, dict):
+            continue
+        st = str(p.get("status") or "Normal")
+        tone = "crit" if "error" in st.lower() else ("warn" if "offline" in st.lower() else "ok")
+        def_tag = _pill("Predeterminada", "info") if p.get("default") else ""
+        pr_rows.append(
+            '<li class="entry-item">'
+            f'<div><strong>{_esc(p.get("name"))}</strong> {_pill(st, tone)} {def_tag}</div>'
+            f'<div class="entry-path">{_copy_code(p.get("port") or "Puerto local")}</div>'
+            "</li>"
+        )
+    pr_html = (
+        f'<ul class="entry-list">{"".join(pr_rows)}</ul>'
+        if pr_rows
+        else f'<div class="clean-state">{svg_icon("info", 15)} <span>No hay impresoras configuradas en el equipo.</span></div>'
+    )
+
+    if jobs:
+        jb_rows = [
+            f'<li class="alert-item"><div class="alert-item-head">{_pill(str(j.get("status") or "Cola"), "warn")} <strong>{_esc(j.get("printer"))}</strong></div>'
+            f'<div class="muted">Doc: {_esc(j.get("document"))} (ID: {_esc(j.get("id"))})</div></li>'
+            for j in jobs if isinstance(j, dict)
+        ]
+        jobs_html = f'<ul class="alert-list">{"".join(jb_rows)}</ul>'
+    else:
+        jobs_html = f'<div class="clean-state">{svg_icon("check", 15)} <span>Cola de impresión despejada (sin trabajos atascados).</span></div>'
+
+    usb_rows: List[str] = []
+    for pe in pnp_e:
+        if isinstance(pe, dict):
+            pe_code = pe.get("code", "?")
+            usb_rows.append(
+                f'<li class="alert-item"><div class="alert-item-head">{_pill(f"Error PnP {pe_code}", "warn")} <strong>{_esc(pe.get("name"))}</strong></div></li>'
+            )
+    for ke in usb_ke:
+        usb_rows.append(f'<li class="alert-item"><code>{_esc(ke)}</code></li>')
+    for u in usbs:
+        if isinstance(u, dict):
+            usb_rows.append(
+                f'<li class="entry-item"><div>{_pill(str(u.get("id") or "USB"), "neutral")} <strong>{_esc(u.get("name"))}</strong></div></li>'
+            )
+    usb_html = (
+        f'<ul class="entry-list">{"".join(usb_rows)}</ul>'
+        if usb_rows
+        else f'<div class="clean-state">{svg_icon("info", 15)} <span>Sin dispositivos USB adicionales detectados.</span></div>'
+    )
+
+    mm_rows = [
+        _kv_row("Servicio de impresión", f"<strong>{_esc(sp_svc)}</strong> {_pill('Activo', 'ok') if sp_ok else _pill('Detenido', 'crit' if printers else 'info')}"),
+        _kv_row("Audio", ", ".join(_esc(a) for a in aud) if aud else '<span class="muted">Ninguno detectado</span>'),
+        _kv_row("Cámaras", ", ".join(_esc(c) for c in cams) if cams else '<span class="muted">Ninguna detectada</span>'),
+        _kv_row("Pantallas", ", ".join(_esc(d) for d in disps) if disps else '<span class="muted">Sin datos</span>'),
+    ]
+
+    return f"""
+    <section id="sec-perifericos" class="section">
+        <div class="section-head">
+            <div class="section-title-group">
+                <span class="section-icon">{svg_icon("printer", 18)}</span>
+                <div>
+                    <h2>Periféricos, impresión y multimedia</h2>
+                    <p class="section-desc">Colas de impresión, dispositivos USB/PnP, audio, cámaras y pantallas conectadas</p>
+                </div>
+            </div>
+        </div>
+        <div class="identity-box">
+            <dl class="kv-grid kv-two-col">
+                {"".join(mm_rows)}
+            </dl>
+            {_render_limited_banner(periph_audit.get("limited_checks"))}
+        </div>
+        <div class="subsystem-grid">
+            <div class="subpanel">
+                <div class="subpanel-head">
+                    <span class="subpanel-icon">{svg_icon("printer", 16)}</span>
+                    <h3>Impresoras configuradas</h3>
+                </div>
+                {pr_html}
+            </div>
+            <div class="subpanel">
+                <div class="subpanel-head">
+                    <span class="subpanel-icon">{svg_icon("inbox", 16)}</span>
+                    <h3>Cola de impresión</h3>
+                </div>
+                {jobs_html}
+            </div>
+            <div class="subpanel">
+                <div class="subpanel-head">
+                    <span class="subpanel-icon">{svg_icon("usb", 16)}</span>
+                    <h3>Dispositivos USB y errores PnP</h3>
+                </div>
+                {usb_html}
+            </div>
+        </div>
+    </section>
+    """
+
+
+def _render_domain_section(dom_audit: Dict[str, Any]) -> str:
+    """Renderiza el estado de dominio corporativo, identidad, NTP, unidades de red, VPN y certificados."""
+    if not isinstance(dom_audit, dict) or not dom_audit:
+        return ""
+
+    ident = dom_audit.get("identity") if isinstance(dom_audit.get("identity"), dict) else {}
+    direc = dom_audit.get("directory") if isinstance(dom_audit.get("directory"), dict) else {}
+    tsync = dom_audit.get("time_sync") if isinstance(dom_audit.get("time_sync"), dict) else {}
+    proxy = dom_audit.get("proxy") if isinstance(dom_audit.get("proxy"), dict) else {}
+    drives = dom_audit.get("mapped_drives") if isinstance(dom_audit.get("mapped_drives"), list) else []
+    vpns = dom_audit.get("vpn_connections") if isinstance(dom_audit.get("vpn_connections"), list) else []
+    certs = dom_audit.get("expiring_certs") if isinstance(dom_audit.get("expiring_certs"), list) else []
+
+    tmp_p = bool(ident.get("temp_profile", False))
+    dom_j = bool(direc.get("domain_joined", False))
+    entra_j = bool(direc.get("entra_joined", False))
+    ntp_ok = bool(tsync.get("synchronized", False))
+    off_s = _safe_float(tsync.get("offset_seconds")) or 0.0
+
+    id_rows = [
+        _kv_row("Usuario activo", f"<strong>{_esc(ident.get('username') or 'N/A')}</strong> {_pill('Admin', 'info') if ident.get('is_admin') else _pill('Estándar', 'neutral')}"),
+        _kv_row("Perfil local", f"{_copy_code(ident.get('profile_path') or '')} {_pill('PERFIL TEMPORAL', 'crit') if tmp_p else _pill('OK', 'ok')}"),
+        _kv_row("Active Directory / Dominio", f"<strong>{_esc(direc.get('domain_name') or 'Workgroup')}</strong> {_pill('Unido', 'ok') if dom_j else _pill('Local', 'neutral')}"),
+        _kv_row("Entra ID / Nube", _pill("Unido (SSO/PRT)" if direc.get("sso_prt") else "Unido", "ok") if entra_j else _pill("No unido", "neutral")),
+        _kv_row("Reloj y NTP", f"{_pill('Sincronizado', 'ok') if ntp_ok else _pill('Desfasado / Sin sync', 'crit' if dom_j else 'warn')} <span class=\"muted\">Fuente: {_esc(tsync.get('source') or 'N/A')} ({off_s:g}s)</span>"),
+        _kv_row("Zona horaria", f"<strong>{_esc(tsync.get('timezone') or 'N/A')}</strong>"),
+        _kv_row("Proxy corporativo", f"{_pill('Habilitado', 'info')} {_copy_code(proxy.get('server') or proxy.get('pac_url') or '')}" if proxy.get("enabled") else _pill("Directo (sin proxy)", "ok")),
+    ]
+    if direc.get("kerberos_principal"):
+        k_ok = bool(direc.get("kerberos_valid", False))
+        id_rows.append(_kv_row("Ticket Kerberos", f"{_pill('Válido', 'ok') if k_ok else _pill('Expirado/Ausente', 'warn')} <code>{_esc(direc.get('kerberos_principal'))}</code>"))
+
+    if drives:
+        drv_items = []
+        for d in drives:
+            if not isinstance(d, dict):
+                continue
+            acc = d.get("accessible")
+            drv_items.append(
+                '<li class="entry-item">'
+                f'<div><strong>{_esc(d.get("name"))}</strong> {_pill(str(d.get("fs") or "RED"), "neutral")} {_pill("Accesible", "ok") if acc else _pill("Inaccesible", "warn")}</div>'
+                f'<div class="entry-path">{_copy_code(d.get("target") or "")}</div>'
+                "</li>"
+            )
+        drives_html = f'<ul class="entry-list">{"".join(drv_items)}</ul>'
+    else:
+        drives_html = f'<div class="clean-state">{svg_icon("info", 15)} <span>Sin unidades de red o montajes SMB/NFS mapeados.</span></div>'
+
+    if vpns:
+        vpn_items = [
+            f'<li class="entry-item"><div><strong>{_esc(v.get("name"))}</strong> {_pill(str(v.get("type") or "VPN"), "neutral")} {_pill(str(v.get("status") or ""), "ok" if "conn" in str(v.get("status", "")).lower() or "activ" in str(v.get("status", "")).lower() else "info")}</div></li>'
+            for v in vpns if isinstance(v, dict)
+        ]
+        vpn_html = f'<ul class="entry-list">{"".join(vpn_items)}</ul>'
+    else:
+        vpn_html = f'<div class="clean-state">{svg_icon("info", 15)} <span>Sin perfiles ni túneles VPN activos detectados.</span></div>'
+
+    if certs:
+        cert_items = []
+        for c in certs:
+            if not isinstance(c, dict):
+                continue
+            dl = int(_safe_float(c.get("days_left")) or 0)
+            c_tone = "crit" if dl <= 0 else "warn"
+            c_lbl = "Vencido" if dl <= 0 else f"Vence en {dl} días"
+            cert_items.append(
+                '<li class="alert-item">'
+                f'<div class="alert-item-head">{_pill(c_lbl, c_tone)} <strong>{_esc(c.get("expires"))}</strong></div>'
+                f'<div class="muted">{_esc(c.get("subject"))}</div>'
+                "</li>"
+            )
+        certs_html = f'<ul class="alert-list">{"".join(cert_items)}</ul>'
+    else:
+        certs_html = f'<div class="clean-state">{svg_icon("check", 15)} <span>Sin certificados personales vencidos o por vencer en los próximos 30 días.</span></div>'
+
+    return f"""
+    <section id="sec-dominio" class="section">
+        <div class="section-head">
+            <div class="section-title-group">
+                <span class="section-icon">{svg_icon("users", 18)}</span>
+                <div>
+                    <h2>Dominio, sesión e identidad corporativa</h2>
+                    <p class="section-desc">Active Directory / Entra ID, sincronización NTP, unidades compartidas, VPN, proxy y certificados</p>
+                </div>
+            </div>
+        </div>
+        <div class="identity-box">
+            <dl class="kv-grid kv-two-col">
+                {"".join(id_rows)}
+            </dl>
+            {_render_limited_banner(dom_audit.get("limited_checks"))}
+        </div>
+        <div class="subsystem-grid">
+            <div class="subpanel">
+                <div class="subpanel-head">
+                    <span class="subpanel-icon">{svg_icon("drive", 16)}</span>
+                    <h3>Unidades y recursos de red</h3>
+                </div>
+                {drives_html}
+            </div>
+            <div class="subpanel">
+                <div class="subpanel-head">
+                    <span class="subpanel-icon">{svg_icon("shield", 16)}</span>
+                    <h3>Conexiones VPN</h3>
+                </div>
+                {vpn_html}
+            </div>
+            <div class="subpanel">
+                <div class="subpanel-head">
+                    <span class="subpanel-icon">{svg_icon("clock", 16)}</span>
+                    <h3>Certificados próximos a vencer</h3>
+                </div>
+                {certs_html}
             </div>
         </div>
     </section>
@@ -3493,17 +4387,29 @@ def render_report_html(report: Any) -> str:
     hw_audit = _extract_section_dict(report, "hardware_audit", "hardware_audit")
     malware_audit = _extract_section_dict(report, "malware_audit", "malware_audit")
     osi = _extract_section_dict(report, "osi_network", "osi_network", "osi")
+    perf_audit = _extract_section_dict(report, "performance_audit", "performance_audit")
+    stab_audit = _extract_section_dict(report, "stability_audit", "stability_audit")
+    stor_audit = _extract_section_dict(report, "storage_audit", "storage_audit")
+    periph_audit = _extract_section_dict(report, "peripherals_audit", "peripherals_audit")
+    dom_audit = _extract_section_dict(report, "domain_audit", "domain_audit")
     switch_audit = _extract_section_dict(report, "switch_audit", "switch_audit")
     telemetry = getattr(report, "telemetry", {}) if isinstance(getattr(report, "telemetry", {}), dict) else {}
     ai_analysis = getattr(report, "ai_analysis", None)
 
     ai_html = _render_ai_section(ai_analysis, getattr(report, "overall_status", "OK"))
     switch_html = _render_switch_section(switch_audit)
+    perf_html = _render_performance_section(perf_audit)
+    stab_html = _render_stability_section(stab_audit)
+    stor_html = _render_storage_section(stor_audit)
+    periph_html = _render_peripherals_section(periph_audit)
+    dom_html = _render_domain_section(dom_audit)
     osi_html = _render_osi_section(osi)
     hw_html = _render_hardware_section(hw, hw_audit, getattr(report, "os_type", "Desconocido"))
     sec_html = _render_security_section(malware_audit)
 
-    has_structured = any((ai_html, switch_html, osi_html, hw_html, sec_html))
+    has_structured = any(
+        (ai_html, switch_html, perf_html, stab_html, stor_html, periph_html, dom_html, osi_html, hw_html, sec_html)
+    )
     telemetry_html = _render_telemetry_section(telemetry, default_open=not has_structured)
 
     # Navegación rápida solo para las secciones presentes
@@ -3512,6 +4418,16 @@ def render_report_html(report: Any) -> str:
         nav_items.append(("sec-diagnostico", "Diagnóstico", "diagnosis"))
     if switch_html:
         nav_items.append(("sec-switch", "Switch", "layers"))
+    if perf_html:
+        nav_items.append(("sec-rendimiento", "Rendimiento", "gauge"))
+    if stab_html:
+        nav_items.append(("sec-estabilidad", "Estabilidad", "diagnosis"))
+    if stor_html:
+        nav_items.append(("sec-almacenamiento", "Almacenamiento", "drive"))
+    if periph_html:
+        nav_items.append(("sec-perifericos", "Periféricos", "printer"))
+    if dom_html:
+        nav_items.append(("sec-dominio", "Dominio", "users"))
     if osi_html:
         nav_items.append(("sec-red", "Red OSI", "layers"))
     if hw_html:
@@ -3531,7 +4447,18 @@ def render_report_html(report: Any) -> str:
         nav_html = f'<nav class="section-nav" aria-label="Secciones del informe"><div class="section-nav-inner">{pills}</div></nav>'
 
     # Signos vitales
-    vital_tiles = _build_vitals(hw_audit, osi, malware_audit, telemetry, switch_audit=switch_audit)
+    vital_tiles = _build_vitals(
+        hw_audit,
+        osi,
+        malware_audit,
+        telemetry,
+        switch_audit=switch_audit,
+        performance_audit=perf_audit,
+        stability_audit=stab_audit,
+        storage_audit=stor_audit,
+        peripherals_audit=periph_audit,
+        domain_audit=dom_audit,
+    )
     vitals_html = f'<div class="vitals-grid">{"".join(vital_tiles)}</div>' if vital_tiles else ""
 
     # Metadatos del encabezado
@@ -3579,6 +4506,11 @@ def render_report_html(report: Any) -> str:
         {nav_html}
         {ai_html}
         {switch_html}
+        {perf_html}
+        {stab_html}
+        {stor_html}
+        {periph_html}
+        {dom_html}
         {osi_html}
         {hw_html}
         {sec_html}

@@ -365,47 +365,92 @@ Responde ÚNICAMENTE con un objeto JSON válido con la siguiente estructura exac
 }}"""
 
     def _build_analysis_prompt(self, data: Dict[str, Any]) -> str:
-        """Constructs an expert IT, Network, and Hardware diagnostician prompt following the OSI Top-Down model and hardware subsystem analysis."""
+        """Construye un prompt especializado por categoría para endpoints Windows/Linux o switches."""
         switch_audit = self._extract_switch_audit(data)
         if switch_audit is not None:
             return self._build_switch_analysis_prompt(data, switch_audit)
 
+        from plugins.endpoints.base import normalize_endpoint_category
+
+        cat_enum = normalize_endpoint_category(data.get("category") or data.get("category_label") or "GENERAL")
+        category_key = cat_enum.value
+        os_label = str(data.get("os_type") or "ENDPOINT").upper()
+
+        focus_map: Dict[str, str] = {
+            "RENDIMIENTO": (
+                "ENFOQUE PRIORITARIO (RENDIMIENTO Y CUELLOS DE BOTELLA):\n"
+                "- Identifica los procesos concretos que saturan CPU o RAM (top_cpu_procs / top_ram_procs).\n"
+                "- Evalúa uptime excesivo (>14 días / Fast Startup), uso de Swap/PageFile (>50% WARN, >85% CRIT), "
+                "plan de energía restrictivo, procesos bloqueados en I/O (D), OOM-kills y exceso de elementos en inicio automático.\n"
+                "- Sugiere comandos de diagnóstico/mitigación seguros para liberar recursos y optimizar el arranque."
+            ),
+            "ESTABILIDAD": (
+                "ENFOQUE PRIORITARIO (ESTABILIDAD, CRASHES Y FALLOS):\n"
+                "- Prioriza como CRIT cualquier BSOD/minidump reciente, apagado inesperado (Kernel-Power 41 / 6008), "
+                "kernel panic o montaje de sistema de archivos en solo lectura (ro).\n"
+                "- Correlaciona fallos de aplicaciones (Event 1000/1002 o coredumps/segfaults), controladores con error PnP "
+                "(ConfigManagerErrorCode), servicios fallidos y reinicios pendientes por actualizaciones."
+            ),
+            "ALMACENAMIENTO": (
+                "ENFOQUE PRIORITARIO (ALMACENAMIENTO Y OCUPACIÓN LÓGICA):\n"
+                "- Analiza particiones con poco espacio libre (<15% WARN, <5% CRIT) y saturación de inodos (>85% WARN, >95% CRIT).\n"
+                "- Señala qué carpetas específicas (heavy_folders, caché, temporales, papelera o archivos eliminados abiertos lsof +L1) "
+                "explican el consumo y sugiere acciones seguras de limpieza sin borrar datos de usuario sin respaldo.\n"
+                "- Destaca como CRIT cualquier error de disco/NTFS/ext4 o partición remontada en solo lectura."
+            ),
+            "PERIFERICOS": (
+                "ENFOQUE PRIORITARIO (PERIFÉRICOS, IMPRESIÓN Y MULTIMEDIA):\n"
+                "- Si el servicio de impresión (Spooler / cups) está detenido habiendo impresoras configuradas, clasifícalo como CRIT.\n"
+                "- Detecta impresoras Offline/Error, trabajos atascados en cola (print_jobs), dispositivos con error PnP "
+                "(ConfigManagerErrorCode) o errores USB en kernel, y ausencia de dispositivos de audio/cámara/pantalla."
+            ),
+            "DOMINIO": (
+                "ENFOQUE PRIORITARIO (DOMINIO, IDENTIDAD Y ACCESOS CORPORATIVOS):\n"
+                "- Clasifica inmediatamente como CRIT un perfil temporal (TEMP), reloj sin sincronizar o con desfase >300s "
+                "en equipo unido a dominio (rompe Kerberos/SSO/TLS), o servicio sssd/winbind caído estando unido a dominio.\n"
+                "- Evalúa estado de unión AD/Entra ID (SSO/PRT), unidades de red inaccesibles, proxy corporativo, túneles VPN "
+                "y certificados personales vencidos o por caducar en <30 días."
+            ),
+            "GENERAL": (
+                "ENFOQUE PRIORITARIO (ANÁLISIS GENERAL / TRIAJE RÁPIDO):\n"
+                "- Evalúa de forma equilibrada CPU, RAM, espacio en disco raíz/C:, conectividad L7-L2, antivirus, uptime "
+                "y señales tempranas de servicios fallidos o eventos críticos en las últimas 24 horas."
+            ),
+        }
+        focus_directives = focus_map.get(category_key, "")
+        focus_block = f"\n{focus_directives}\n" if focus_directives else ""
+
         data_str = json.dumps(data, indent=2, ensure_ascii=False)
-        return f"""Eres un Ingeniero Principal de Redes, Infraestructura TI, Diagnóstico de Hardware y Ciberseguridad. Analiza la siguiente telemetría de un host (identidad de hardware, subsistemas físicos de Placa/CPU/RAM/Almacenamiento/GPU, y pila de red organizada según el Modelo OSI: Capa 7 a Capa 1) recolectada por el dispositivo de campo REI.
+        return f"""Eres un Ingeniero Principal de Redes, Infraestructura TI, Diagnóstico de Hardware y Ciberseguridad. Analiza la siguiente telemetría de un host ({os_label}) recolectada por el dispositivo de campo REI para la categoría: {category_key}.
 
 TELEMETRÍA RECOLECTADA:
 {data_str}
-
+{focus_block}
 DIRECTIVAS CRÍTICAS DE ANÁLISIS:
 1. Conecta los puntos en Red (Modelo OSI Top-Down):
    - Si la Capa 7 falla (resolución DNS o tráfico HTTP), determina si la causa raíz es de Capa 3 (pérdida de paquetes, ruta por defecto, ping Gateway/Internet), Capa 2 (falla de DHCP, dirección APIPA 169.254, baja señal Wi-Fi < 40%, conflicto ARP) o Capa 1 (cable desconectado, carrier down, negociación a 100M).
    - Identifica con precisión el dominio de la falla: ¿Es problema del ENDPOINT (driver, adaptador, IP estática errónea, portal cautivo no autenticado) o de la INFRAESTRUCTURA (DHCP agotado, switch caído, DNS caído, corte del ISP)?
-2. Audita los Subsistemas de Hardware:
+2. Audita los Subsistemas de Hardware, Rendimiento, Estabilidad, Almacenamiento, Periféricos y Dominio cuando estén presentes:
    - Almacenamiento y Salud SMART: Si alguna unidad física predice fallos SMART (PredictFailure / smart_fail), catalógala inmediatamente como CRÍTICO y prioriza respaldo.
-   - Espacio en Disco: Si alguna partición tiene < 10% de espacio disponible, alertar riesgo de bloqueo; si tiene < 5%, marcar CRÍTICO.
-   - Procesador y Térmica: Correlaciona carga de CPU y temperatura. Si supera los 80°C, alerta sobre estrangulamiento térmico (thermal throttling).
-   - Memoria RAM: Evalúa saturación (> 90%) y slots/módulos para posibles cuellos de botella o necesidad de ampliación.
-   - Energía / Batería: Evalúa nivel de carga y desgaste en equipos portátiles.
-3. Audita la Seguridad, Amenazas y Posible Malware (DFIR Triage):
-   - Defensas del Endpoint: Si el antivirus está inactivo o ausente, o el cortafuegos deshabilitado, cataloga como riesgo CRÍTICO.
-   - Procesos Sospechosos y Memoria: Evalúa procesos ejecutándose desde directorios temporales (%TEMP%, AppData, /tmp, /dev/shm), suplantación de nombres (masquerading como svchost/lsass fuera de System32), o binarios eliminados en memoria (deleted).
-   - Persistencia: Evalúa claves Run/RunOnce, Carpeta de Inicio (Startup), Crontabs de usuario y servicios systemd locales.
-   - Conexiones y Sockets C2: Detecta conexiones salientes hacia puertos comunes de Command & Control o reverse shells (4444, 1337, 6667, 8888, 9001, 31337). Si existen, marcar inmediatamente como CRÍTICO.
-   - Integridad del Sistema: Si el archivo hosts presenta redirecciones de dominios de seguridad o actualización, marcar de inmediato como CRÍTICO.
-   - Artefactos Recientes: Alerta sobre binarios o scripts sospechosos depositados en carpetas temporales durante los últimos 7 días.
-4. Proporciona comandos técnicos de remediación accionables y específicos para el sistema operativo detectado (PowerShell / WMI para Windows, bash / ip / smartctl / systemctl para Linux).
+   - Espacio en Disco e Inodos: Si alguna partición tiene < 10% libre (>90% uso) o inodos >85%, alerta; si tiene < 5% libre (>95% uso), inodos >95% o montaje solo lectura (ro), marca CRÍTICO.
+   - Procesador, Térmica y Rendimiento: Correlaciona CPU, temperatura (>80°C throttling), RAM (>90%), Swap/PageFile (>85%), procesos top y uptime elevado.
+   - Estabilidad, Periféricos y Dominio: Destaca BSOD/apagados inesperados, servicios caídos, colas de impresión atascadas, errores PnP, perfiles temporales, desfase horario NTP o certificados próximos a vencer.
+   - Si el campo `limited_checks` indica sondas sin privilegios de administrador/root, NO lo trates como falla crítica del equipo; menciónalo solo como nota informativa si es relevante.
+3. Audita la Seguridad, Amenazas y Posible Malware (DFIR Triage) cuando exista `malware_audit`:
+   - Defensas del Endpoint, procesos sospechosos, persistencia, sockets C2, archivo hosts y artefactos temporales recientes.
+4. Proporciona comandos técnicos de remediación accionables y específicos para el sistema operativo detectado (PowerShell / WMI / w32tm / dsregcmd para Windows; bash / ip / systemctl / journalctl / du / lpstat / timedatectl para Linux).
 
 Responde ÚNICAMENTE con un objeto JSON válido con la siguiente estructura exacta:
 {{
-  "summary": "Resumen ejecutivo de 2 a 3 líneas del estado del equipo, hardware, seguridad/amenazas y red, indicando causas principales y severidad.",
+  "summary": "Resumen ejecutivo de 2 a 3 líneas del estado del equipo en el alcance diagnosticado, indicando causas principales y severidad.",
   "overall_status": "OK" | "WARN" | "CRIT",
   "root_causes": [
-    "Causa raíz 1 identificada (indicando subsistema de hardware, seguridad o capa OSI afectada)",
+    "Causa raíz 1 identificada (indicando subsistema afectado)",
     "Causa raíz 2 identificada"
   ],
   "action_plan": [
     "Comando de terminal o acción técnica 1 para solucionar la falla",
-    "Comando de terminal o acción técnica 2 recomendado"
+    "Comando de terminal o acción técnica 2 recomendada"
   ]
 }}"""
 
@@ -742,6 +787,16 @@ Responde ÚNICAMENTE con un objeto JSON válido con la siguiente estructura exac
         hw_audit = hw_audit if isinstance(hw_audit, dict) else {}
         malware_audit = data.get("malware_audit") or telemetry.get("malware_audit", {})
         malware_audit = malware_audit if isinstance(malware_audit, dict) else {}
+        perf_audit = data.get("performance_audit") or telemetry.get("performance_audit", {})
+        perf_audit = perf_audit if isinstance(perf_audit, dict) else {}
+        stab_audit = data.get("stability_audit") or telemetry.get("stability_audit", {})
+        stab_audit = stab_audit if isinstance(stab_audit, dict) else {}
+        stor_audit = data.get("storage_audit") or telemetry.get("storage_audit", {})
+        stor_audit = stor_audit if isinstance(stor_audit, dict) else {}
+        periph_audit = data.get("peripherals_audit") or telemetry.get("peripherals_audit", {})
+        periph_audit = periph_audit if isinstance(periph_audit, dict) else {}
+        dom_audit = data.get("domain_audit") or telemetry.get("domain_audit", {})
+        dom_audit = dom_audit if isinstance(dom_audit, dict) else {}
         os_type = str(data.get("os_type", "")).upper()
         category = str(data.get("category", "")).upper()
 
@@ -966,15 +1021,298 @@ Responde ÚNICAMENTE con un objeto JSON válido con la siguiente estructura exac
             if status != "CRIT":
                 status = "WARN"
 
+        # 6. Check Performance Audit (RENDIMIENTO)
+        if perf_audit:
+            try:
+                p_swap = float(perf_audit.get("swap_percent") or 0)
+                if p_swap > 85:
+                    root_causes.append(f"[Rendimiento] Uso crítico de Swap/PageFile ({p_swap:.1f}%) indicando presión severa de memoria")
+                    action_plan.append("Cerrar procesos con mayor consumo de RAM o ampliar la memoria física")
+                    status = "CRIT"
+                elif p_swap > 50:
+                    root_causes.append(f"[Rendimiento] Uso elevado de Swap/PageFile ({p_swap:.1f}%)")
+                    action_plan.append("Revisar procesos en memoria y reducir carga de aplicaciones simultáneas")
+                    if status != "CRIT":
+                        status = "WARN"
+            except (ValueError, TypeError):
+                pass
+
+            try:
+                p_up = float(perf_audit.get("uptime_hours") or 0)
+                if p_up > 336:
+                    root_causes.append(f"[Rendimiento] Equipo con {p_up:.0f} horas sin reinicio real (>14 días)")
+                    action_plan.append("Programar un reinicio completo del equipo para liberar memoria y aplicar parches pendientes")
+                    if status != "CRIT":
+                        status = "WARN"
+            except (ValueError, TypeError):
+                pass
+
+            try:
+                p_load = perf_audit.get("load_1m")
+                p_cores = max(1, int(perf_audit.get("cpu_cores") or 1))
+                if p_load is not None:
+                    ratio = float(p_load) / float(p_cores)
+                    if ratio > 3.0:
+                        root_causes.append(f"[Rendimiento] Sobrecarga crítica de CPU (load 1m {p_load} en {p_cores} núcleos)")
+                        action_plan.append("Auditar procesos activos con: ps -eo pid,comm,%cpu --sort=-%cpu | head -n 10")
+                        status = "CRIT"
+                    elif ratio > 1.5:
+                        root_causes.append(f"[Rendimiento] Carga elevada de CPU (load 1m {p_load} en {p_cores} núcleos)")
+                        action_plan.append("Identificar procesos con mayor uso de CPU y revisar tareas en segundo plano")
+                        if status != "CRIT":
+                            status = "WARN"
+            except (ValueError, TypeError):
+                pass
+
+            if int(perf_audit.get("oom_kills_recent") or 0) > 0:
+                root_causes.append("[Rendimiento] Eventos recientes de OOM-Killer detectados (el kernel terminó procesos por falta de RAM)")
+                action_plan.append("Revisar procesos terminados con: journalctl -b -k | grep -i oom")
+                status = "CRIT"
+
+            if int(perf_audit.get("io_wait_procs") or 0) >= 3:
+                root_causes.append(f"[Rendimiento] {perf_audit.get('io_wait_procs')} procesos bloqueados en espera de I/O (estado D)")
+                action_plan.append("Verificar latencia de disco o montajes de red colgados")
+                if status != "CRIT":
+                    status = "WARN"
+
+            if int(perf_audit.get("startup_count") or 0) > 12:
+                root_causes.append(f"[Rendimiento] Exceso de elementos en inicio automático ({perf_audit.get('startup_count')})")
+                cmd_st = "Abrir Administrador de Tareas > Aplicaciones de arranque y deshabilitar innecesarias" if os_type == "WINDOWS" else "Revisar ~/.config/autostart y systemctl --user list-unit-files --state=enabled"
+                action_plan.append(cmd_st)
+                if status != "CRIT":
+                    status = "WARN"
+
+            pwr_plan = str(perf_audit.get("power_plan") or "").lower()
+            if any(tok in pwr_plan for tok in ("ahorro", "power saver", "power-saver", "powersave")):
+                root_causes.append(f"[Rendimiento] Plan de energía restrictivo activo ({perf_audit.get('power_plan')})")
+                pwr_cmd = "powercfg /setactive SCHEME_BALANCED" if os_type == "WINDOWS" else "powerprofilesctl set balanced"
+                action_plan.append(f"Cambiar a plan equilibrado si el equipo está conectado a corriente: {pwr_cmd}")
+                if status != "CRIT":
+                    status = "WARN"
+
+        # 7. Check Stability Audit (ESTABILIDAD)
+        if stab_audit:
+            bsod_cnt = int(stab_audit.get("bsod_count") or 0)
+            unexp_cnt = int(stab_audit.get("unexpected_shutdowns") or 0)
+            if bsod_cnt > 0 or unexp_cnt > 0:
+                root_causes.append(f"[Estabilidad] Detectados {bsod_cnt} BSOD y {unexp_cnt} apagado(s) inesperado(s) recientes")
+                st_cmd = "Analizar minidumps en C:\\Windows\\Minidump y eventos Kernel-Power 41 / BugCheck 1001" if os_type == "WINDOWS" else "Revisar logs de kernel con: journalctl -b -1 -p err..emerg"
+                action_plan.append(st_cmd)
+                status = "CRIT"
+
+            ro_m = stab_audit.get("readonly_mounts") if isinstance(stab_audit.get("readonly_mounts"), list) else []
+            if ro_m:
+                root_causes.append(f"[Estabilidad] Sistema de archivos remontado en solo lectura: {', '.join(str(x) for x in ro_m)}")
+                action_plan.append("Respaldar datos de inmediato y programar verificación de integridad (fsck) en modo rescate")
+                status = "CRIT"
+
+            f_svcs = stab_audit.get("failed_services") if isinstance(stab_audit.get("failed_services"), list) else []
+            if f_svcs:
+                root_causes.append(f"[Estabilidad] {len(f_svcs)} servicio(s) del sistema detenidos o fallidos: {', '.join(str(s) for s in f_svcs[:5])}")
+                svc_cmd = f"Get-Service {', '.join(str(s) for s in f_svcs[:3])} | Restart-Service" if os_type == "WINDOWS" else f"sudo systemctl status {f_svcs[0]}"
+                action_plan.append(f"Inspeccionar y recuperar servicios fallidos: {svc_cmd}")
+                if status != "CRIT":
+                    status = "WARN"
+
+            d_errs = stab_audit.get("driver_errors") if isinstance(stab_audit.get("driver_errors"), list) else []
+            if d_errs:
+                root_causes.append(f"[Estabilidad] {len(d_errs)} dispositivo(s) con error de controlador en el sistema")
+                action_plan.append("Actualizar o reinstalar controladores con código de error en el Administrador de Dispositivos")
+                if status != "CRIT":
+                    status = "WARN"
+
+            crashes = (stab_audit.get("app_crashes") or []) if isinstance(stab_audit.get("app_crashes"), list) else []
+            cdumps = (stab_audit.get("coredumps") or []) if isinstance(stab_audit.get("coredumps"), list) else []
+            if len(crashes) + len(cdumps) > 0:
+                root_causes.append(f"[Estabilidad] Se registraron {len(crashes) + len(cdumps)} cierre(s) inesperado(s) de aplicaciones")
+                action_plan.append("Revisar actualizaciones y registros de las aplicaciones afectadas")
+                if status != "CRIT":
+                    status = "WARN"
+
+            if stab_audit.get("reboot_pending") is True:
+                root_causes.append("[Estabilidad] Reinicio del sistema operativo pendiente por actualizaciones")
+                action_plan.append("Reiniciar el equipo para completar la instalación de parches del sistema")
+                if status != "CRIT":
+                    status = "WARN"
+
+        # 8. Check Storage Audit (ALMACENAMIENTO)
+        if stor_audit:
+            s_vols = stor_audit.get("volumes") if isinstance(stor_audit.get("volumes"), list) else []
+            for v in s_vols:
+                if not isinstance(v, dict):
+                    continue
+                lbl = v.get("mount") or v.get("drive") or "Volumen"
+                try:
+                    u_pct = float(v["use_pct"]) if v.get("use_pct") is not None else (100.0 - float(v.get("free_pct", 100.0)))
+                    if u_pct >= 95:
+                        root_causes.append(f"[Almacenamiento] Espacio crítico en {lbl} ({u_pct:.1f}% utilizado)")
+                        action_plan.append(f"Liberar espacio urgentemente en {lbl} revisando las carpetas más pesadas detectadas")
+                        status = "CRIT"
+                    elif u_pct >= 85:
+                        root_causes.append(f"[Almacenamiento] Ocupación alta en {lbl} ({u_pct:.1f}% utilizado)")
+                        action_plan.append(f"Depurar archivos temporales, descargas y cachés en {lbl}")
+                        if status != "CRIT":
+                            status = "WARN"
+                except (ValueError, TypeError):
+                    pass
+
+            s_inos = stor_audit.get("inodes") if isinstance(stor_audit.get("inodes"), list) else []
+            for ino in s_inos:
+                if not isinstance(ino, dict):
+                    continue
+                try:
+                    ipct = float(ino.get("iuse_pct") or 0)
+                    if ipct >= 95:
+                        root_causes.append(f"[Almacenamiento] Agotamiento crítico de inodos en {ino.get('mount', '/')} ({ipct:.0f}%)")
+                        action_plan.append("Localizar directorios con millones de archivos pequeños en /var/spool, /tmp o cachés")
+                        status = "CRIT"
+                    elif ipct >= 85:
+                        root_causes.append(f"[Almacenamiento] Uso elevado de inodos en {ino.get('mount', '/')} ({ipct:.0f}%)")
+                        action_plan.append("Revisar y depurar directorios con alta densidad de archivos temporales")
+                        if status != "CRIT":
+                            status = "WARN"
+                except (ValueError, TypeError):
+                    pass
+
+            s_derrs = stor_audit.get("disk_errors") if isinstance(stor_audit.get("disk_errors"), list) else []
+            s_ro = stor_audit.get("readonly_mounts") if isinstance(stor_audit.get("readonly_mounts"), list) else []
+            if s_derrs or s_ro:
+                root_causes.append(f"[Almacenamiento] Se detectaron {len(s_derrs)} error(es) de disco/FS y {len(s_ro)} montaje(s) en solo lectura")
+                fs_cmd = "chkdsk C: /scan" if os_type == "WINDOWS" else "sudo smartctl -a /dev/nvme0n1 || dmesg | grep -iE 'ext4|i/o error'"
+                action_plan.append(f"Respaldar datos prioritarios y verificar integridad del disco: {fs_cmd}")
+                status = "CRIT"
+
+            del_o = stor_audit.get("deleted_open_files") if isinstance(stor_audit.get("deleted_open_files"), list) else []
+            if del_o:
+                root_causes.append(f"[Almacenamiento] {len(del_o)} archivo(s) borrado(s) siguen abiertos por procesos reteniendo espacio")
+                action_plan.append("Reiniciar los servicios/procesos que mantienen descriptores eliminados abiertos (lsof +L1)")
+                if status != "CRIT":
+                    status = "WARN"
+
+        # 9. Check Peripherals Audit (PERIFERICOS)
+        if periph_audit:
+            p_printers = periph_audit.get("printers") if isinstance(periph_audit.get("printers"), list) else []
+            if periph_audit.get("spooler_running") is False and p_printers:
+                root_causes.append(f"[Periféricos] Servicio de impresión ({periph_audit.get('spooler_service', 'Spooler')}) detenido con impresoras configuradas")
+                sp_cmd = "Restart-Service Spooler" if os_type == "WINDOWS" else "sudo systemctl restart cups"
+                action_plan.append(f"Iniciar servicio de impresión: {sp_cmd}")
+                status = "CRIT"
+
+            p_jobs = periph_audit.get("print_jobs") if isinstance(periph_audit.get("print_jobs"), list) else []
+            if p_jobs:
+                root_causes.append(f"[Periféricos] {len(p_jobs)} trabajo(s) pendiente(s) o atascado(s) en la cola de impresión")
+                cl_cmd = "Get-Printer | Get-PrintJob | Remove-PrintJob" if os_type == "WINDOWS" else "cancel -a"
+                action_plan.append(f"Revisar y purgar trabajos bloqueados en cola: {cl_cmd}")
+                if status != "CRIT":
+                    status = "WARN"
+
+            bad_pr = [
+                p.get("name", "Impresora") for p in p_printers
+                if isinstance(p, dict) and any(k in str(p.get("status", "")).lower() for k in ("error", "offline", "jam", "stopped"))
+            ]
+            if bad_pr:
+                root_causes.append(f"[Periféricos] Impresora(s) en estado Offline/Error: {', '.join(bad_pr[:3])}")
+                action_plan.append("Verificar conectividad de red/USB, papel y estado físico de la impresora")
+                if status != "CRIT":
+                    status = "WARN"
+
+            p_pnp = periph_audit.get("pnp_errors") if isinstance(periph_audit.get("pnp_errors"), list) else []
+            p_usbe = periph_audit.get("usb_kernel_errors") if isinstance(periph_audit.get("usb_kernel_errors"), list) else []
+            if p_pnp or p_usbe:
+                root_causes.append(f"[Periféricos] Detectados {len(p_pnp)} error(es) PnP y {len(p_usbe)} error(es) de bus USB")
+                action_plan.append("Reconectar periféricos afectados en otro puerto USB y reinstalar controladores")
+                if status != "CRIT":
+                    status = "WARN"
+
+        # 10. Check Domain & Session Audit (DOMINIO)
+        if dom_audit:
+            d_ident = dom_audit.get("identity") if isinstance(dom_audit.get("identity"), dict) else {}
+            d_dir = dom_audit.get("directory") if isinstance(dom_audit.get("directory"), dict) else {}
+            d_time = dom_audit.get("time_sync") if isinstance(dom_audit.get("time_sync"), dict) else {}
+            d_drives = dom_audit.get("mapped_drives") if isinstance(dom_audit.get("mapped_drives"), list) else []
+            d_certs = dom_audit.get("expiring_certs") if isinstance(dom_audit.get("expiring_certs"), list) else []
+
+            if d_ident.get("temp_profile") is True:
+                root_causes.append("[Dominio/Sesión] El usuario inició con un PERFIL TEMPORAL (TEMP): riesgo de pérdida de archivos locales al cerrar sesión")
+                action_plan.append("Respaldar archivos del escritorio/descargas y reparar la clave ProfileList (.bak) en el registro")
+                status = "CRIT"
+
+            dom_joined = bool(d_dir.get("domain_joined", False))
+            if dom_joined and d_dir.get("directory_service_ok") is False:
+                root_causes.append(f"[Dominio/Sesión] Servicio de integración de dominio ({d_dir.get('directory_service')}) caído")
+                action_plan.append(f"Reiniciar servicio de dominio: sudo systemctl restart {d_dir.get('directory_service', 'sssd')}")
+                status = "CRIT"
+
+            try:
+                off_s = abs(float(d_time.get("offset_seconds") or 0))
+            except (ValueError, TypeError):
+                off_s = 0.0
+            if d_time.get("synchronized") is False or off_s > 300:
+                root_causes.append(f"[Dominio/Sesión] Reloj NTP del sistema sin sincronizar o desfasado ({off_s:.0f}s): puede romper Kerberos, SSO y TLS")
+                ntp_cmd = "w32tm /resync /force" if os_type == "WINDOWS" else "sudo timedatectl set-ntp true"
+                action_plan.append(f"Forzar resincronización horaria NTP: {ntp_cmd}")
+                status = "CRIT" if dom_joined else ("CRIT" if status == "CRIT" else "WARN")
+
+            bad_drv = [d.get("name", "Unidad") for d in d_drives if isinstance(d, dict) and d.get("accessible") is False]
+            if bad_drv:
+                root_causes.append(f"[Dominio/Sesión] Unidad(es) de red inaccesible(s): {', '.join(bad_drv[:4])}")
+                action_plan.append("Validar conectividad VPN/SMB hacia el servidor de archivos y renovar credenciales")
+                if status != "CRIT":
+                    status = "WARN"
+
+            if d_certs:
+                root_causes.append(f"[Dominio/Sesión] {len(d_certs)} certificado(s) personal(es) vencido(s) o por expirar en <30 días")
+                action_plan.append("Renovar certificados próximos a caducar antes de que afecten VPN, Wi-Fi 802.1X o correo")
+                if status != "CRIT":
+                    status = "WARN"
+
+        # 11. Quick triage checks in GENERAL
+        try:
+            r_disk = telemetry.get("root_disk_use_pct")
+            if r_disk is not None and not stor_audit:
+                rd_val = float(r_disk)
+                if rd_val >= 95:
+                    root_causes.append(f"[General/Disco] Unidad principal casi llena ({rd_val:.0f}% en uso)")
+                    action_plan.append("Ejecutar análisis de ALMACENAMIENTO para localizar carpetas pesadas y liberar espacio")
+                    status = "CRIT"
+                elif rd_val >= 85:
+                    root_causes.append(f"[General/Disco] Espacio reducido en unidad principal ({rd_val:.0f}% en uso)")
+                    action_plan.append("Ejecutar análisis de ALMACENAMIENTO para revisar carpetas y cachés")
+                    if status != "CRIT":
+                        status = "WARN"
+        except (ValueError, TypeError):
+            pass
+
+        if int(telemetry.get("failed_services_count") or 0) > 0 and not stab_audit:
+            root_causes.append(f"[General/Servicios] {telemetry.get('failed_services_count')} servicio(s) fallidos en el sistema")
+            action_plan.append("Ejecutar análisis ESTAB. / FALLOS o revisar con: systemctl --failed")
+            if status != "CRIT":
+                status = "WARN"
+
         if not root_causes:
-            if "MALWARE" in category or "VIRUS" in category:
+            if "MALWARE" in category or "VIRUS" in category or malware_audit:
                 root_causes.append("Auditoría de seguridad nominal. No se detectaron indicios de malware, procesos anómalos ni sockets C2.")
                 action_plan.append("Mantener definiciones antivirus actualizadas y realizar análisis periódicos.")
-            elif "HARDWARE" in category or "CPU" in category:
+            elif "RENDIMIENTO" in category or perf_audit:
+                root_causes.append("Rendimiento nominal: CPU, RAM, paginación y arranque dentro de parámetros saludables.")
+                action_plan.append("Mantener reinicios periódicos y controlar aplicaciones en el inicio automático.")
+            elif "ESTAB" in category or stab_audit:
+                root_causes.append("Estabilidad nominal: sin BSOD, apagados inesperados, errores de controladores ni servicios caídos.")
+                action_plan.append("Mantener actualizaciones de controladores y sistema operativo al día.")
+            elif "ALMACENAMIENTO" in category or stor_audit:
+                root_causes.append("Almacenamiento nominal: volúmenes con espacio disponible saludable y sin errores de sistema de archivos.")
+                action_plan.append("Mantener depuración periódica de temporales y respaldos actualizados.")
+            elif "PERIFERICO" in category or periph_audit:
+                root_causes.append("Periféricos nominales: subsistema de impresión, bus USB y dispositivos multimedia operativos.")
+                action_plan.append("Sin acciones correctivas requeridas en este momento.")
+            elif "DOMINIO" in category or dom_audit:
+                root_causes.append("Sesión y dominio nominales: identidad, sincronización horaria y recursos corporativos en orden.")
+                action_plan.append("Mantener monitoreo de expiración de certificados y sincronización NTP.")
+            elif "HARDWARE" in category or hw_audit:
                 root_causes.append("Subsistemas de hardware nominales (CPU, RAM, Discos y Firmware).")
                 action_plan.append("Mantener monitoreo preventivo y ventilación adecuada.")
             else:
-                root_causes.append("Pila de red nominal (Capa 7 a Capa 1). No se detectaron anomalías.")
+                root_causes.append("Diagnóstico general nominal: conectividad, recursos base y estado operativo sin anomalías.")
                 action_plan.append("Mantener monitoreo preventivo y parches de seguridad al día.")
 
         summary_suffix = f" [{reason}]" if reason else ""

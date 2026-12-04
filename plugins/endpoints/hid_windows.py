@@ -5,19 +5,23 @@ for Windows endpoints with automated JSON exfiltration to REI's local FastAPI se
 """
 
 import base64
-import json
 import logging
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.ducky import DuckyInjector
-from core.errors import format_oled_error
-from core.interfaces import (
-    DiagnosticMetric,
-    DiagnosticResult,
-    DiagnosticStatus,
-    IDiagnosticPlugin,
-    Severity,
+from core.interfaces import DiagnosticMetric, Severity
+from plugins.endpoints.base import (
+    BaseEndpointHIDPlugin,
+    EndpointCategory,
+    normalize_endpoint_category,
+    promote_severity,
+    safe_float,
+)
+from plugins.endpoints.windows_probes import (
+    WINDOWS_PS_HELPERS,
+    build_windows_dry_run_payload,
+    build_windows_probe_ps,
 )
 
 logger = logging.getLogger("REI.Plugins.Endpoints.Windows")
@@ -31,24 +35,16 @@ class WindowsPayloadGenerator:
 
     @classmethod
     def normalize_category(cls, category: str) -> str:
-        """Normalizes diagnostic category names to standard canonical tokens."""
-        cat = category.upper().strip()
-        if "RED" in cat or "CONEXION" in cat or "NETWORK" in cat:
-            return "RED"
-        elif "HARDWARE" in cat or "CPU" in cat:
-            return "HARDWARE"
-        elif "MALWARE" in cat or "VIRUS" in cat or "PROCESOS" in cat:
-            return "MALWARE"
-        elif "OTROS" in cat or "LOGS" in cat or "REGISTROS" in cat:
-            return "LOGS"
-        return "COMPLETO"
+        """Normaliza los nombres de categoría de diagnóstico al token canónico."""
+        return normalize_endpoint_category(category).value
 
     @classmethod
     def get_powershell_script(cls, category: str, server_url: str = "http://10.0.0.1:8000") -> str:
         """
         Returns the raw PowerShell script that gathers telemetry and posts JSON to server_url.
         """
-        cat = cls.normalize_category(category)
+        cat_enum = normalize_endpoint_category(category)
+        cat = cat_enum.value
         endpoint_uri = f"{server_url.rstrip('/')}/api/v1/endpoint/report"
 
         if cat == "RED":
@@ -82,9 +78,9 @@ class WindowsPayloadGenerator:
             $p53_gw=$false;
             if($gw){try{$c53=New-Object System.Net.Sockets.TcpClient;$ar53=$c53.BeginConnect($gw,53,$null,$null);$p53_gw=$ar53.AsyncWaitHandle.WaitOne(800,$false);$c53.Close()}catch{}};
             $p443_ext=$false;
-            try{$c443=New-Object System.Net.Sockets.TcpClient;$ar443=$c443.BeginConnect('1.1.1.1',443,$null,$null);$p443_ext=$ar443.AsyncWaitHandle.WaitOne(1000,$false);$c443.Close()}catch{}};
-            $gw_ping=if($gw){(Test-Connection -TargetName $gw -Count 2 -Quiet)}else{$false};
-            $ext_ping=(Test-Connection -TargetName '8.8.8.8' -Count 2 -Quiet);
+            try{$c443=New-Object System.Net.Sockets.TcpClient;$ar443=$c443.BeginConnect('1.1.1.1',443,$null,$null);$p443_ext=$ar443.AsyncWaitHandle.WaitOne(1000,$false);$c443.Close()}catch{};
+            $gw_ping=if($gw){(Test-Connection -ComputerName $gw -Count 2 -Quiet)}else{$false};
+            $ext_ping=(Test-Connection -ComputerName '8.8.8.8' -Count 2 -Quiet);
             $hops=@();
             try{
                 $tr=tracert -d -h 4 -w 300 8.8.8.8;
@@ -121,26 +117,26 @@ class WindowsPayloadGenerator:
             $ram_free=[math]::Round($os.FreePhysicalMemory/1MB,1);
             $ram_used=[math]::Round($ram_total - $ram_free,1);
             $ram_pct=[math]::Round((($os.TotalVisibleMemorySize - $os.FreePhysicalMemory)/$os.TotalVisibleMemorySize * 100),1);
-            $dimms=Get-CimInstance Win32_PhysicalMemory | ForEach-Object {@{slot=$_.DeviceLocator;size_gb=[math]::Round($_.Capacity/1GB,1);speed_mhz=$_.Speed;mfr=$_.Manufacturer;part=if($_.PartNumber){($_.PartNumber).Trim()}else{""}}};
+            $dimms=@(Get-CimInstance Win32_PhysicalMemory | ForEach-Object {$pn=if($_.PartNumber){($_.PartNumber).Trim()}else{""};@{slot=$_.DeviceLocator;size_gb=[math]::Round($_.Capacity/1GB,1);speed_mhz=$_.Speed;mfr=$_.Manufacturer;part=$pn}});
             $slots_count=try{(Get-CimInstance Win32_PhysicalMemoryArray).MemoryDevices}catch{$dimms.Count};
-            $p_disks=Get-CimInstance Win32_DiskDrive | ForEach-Object {
+            $p_disks=@(Get-CimInstance Win32_DiskDrive | ForEach-Object {
                 $sf=$false;
                 try{
                     $inst_id=$_.DeviceID.Replace('\\','\\\\');
                     $chk=Get-CimInstance -Namespace root/wmi -ClassName MSStorageDriver_FailurePredictStatus -ErrorAction SilentlyContinue | Where-Object {$_.InstanceName -like "*$inst_id*"};
-                    if($chk){$sf=$chk.PredictFailure}
+                    if($chk){$sf=$chk.PredictFailure};
                 }catch{};
                 @{model=$_.Model;size_gb=[math]::Round($_.Size/1GB,1);bus=$_.InterfaceType;smart_fail=$sf}
-            };
-            $vols=Get-CimInstance Win32_LogicalDisk | Where-Object {$_.DriveType -eq 3} | ForEach-Object {
+            });
+            $vols=@(Get-CimInstance Win32_LogicalDisk | Where-Object {$_.DriveType -eq 3} | ForEach-Object {
                 $pct_free=if($_.Size -gt 0){[math]::Round(($_.FreeSpace/$_.Size)*100,1)}else{0};
                 @{drive=$_.DeviceID;fs=$_.FileSystem;size_gb=[math]::Round($_.Size/1GB,1);free_gb=[math]::Round($_.FreeSpace/1GB,1);free_pct=$pct_free}
-            };
+            });
             $disks_summary=($vols | ForEach-Object {"$($_.drive) Libre:$($_.free_gb)GB/$($_.size_gb)GB ($($_.free_pct)%)"}) -join '; ';
             $battery=$null;
             $bat=Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1;
             if($bat){$battery=@{present=$true;charge_pct=$bat.EstimatedChargeRemaining;status=$bat.BatteryStatus}};
-            $gpus=Get-CimInstance Win32_VideoController | ForEach-Object {@{name=$_.Name;driver=$_.DriverVersion;vram_mb=if($_.AdapterRAM){[math]::Round($_.AdapterRAM/1MB)}else{$null};res=$_.VideoModeDescription}};
+            $gpus=@(Get-CimInstance Win32_VideoController | ForEach-Object {$vram=if($_.AdapterRAM){[math]::Round($_.AdapterRAM/1MB)}else{$null};@{name=$_.Name;driver=$_.DriverVersion;vram_mb=$vram;res=$_.VideoModeDescription}});
             $hw_audit=@{
                 system=@{manufacturer=$cs.Manufacturer;model=$cs.Model;serial=$bios.SerialNumber;board_mfr=$board.Manufacturer;board_product=$board.Product;bios_version=$bios.SMBIOSBIOSVersion;bios_date=$bios.ReleaseDate;os_name=$os.Caption;os_build=$os.BuildNumber};
                 cpu=@{name=$cpu.Name;cores=$cpu.NumberOfCores;threads=$cpu.NumberOfLogicalProcessors;max_mhz=$cpu.MaxClockSpeed;current_mhz=$cpu.CurrentClockSpeed;load_pct=$cpu_load};
@@ -160,12 +156,12 @@ class WindowsPayloadGenerator:
             if($av_prod){
                 try{
                     $st_h=[Convert]::ToString($av_prod.productState, 16).PadLeft(6, '0');
-                    if($st_h.Substring(1, 2) -in @("10", "11")){$av_act=$true}
-                }catch{$av_act=$true}
-            }
+                    if($st_h.Substring(1, 2) -in @("10", "11")){$av_act=$true};
+                }catch{$av_act=$true};
+            };
             $fw_on=try{(New-Object -ComObject HNetCfg.FwPolicy2).FirewallEnabled(1)}catch{$null};
 
-            $all_p=Get-Process -ErrorAction SilentlyContinue | Where-Object {$_.Path};
+            $all_p=@(Get-Process -ErrorAction SilentlyContinue | Where-Object {$_.Path});
             $susp_p=@();
             foreach($pr in $all_p){
                 $pp=$pr.Path;
@@ -176,11 +172,12 @@ class WindowsPayloadGenerator:
                     $susp=$true;$rsn="Ejecución desde carpeta temporal/pública";
                 }elseif($pn -in @("svchost","lsass","explorer","services") -and ($pp -notmatch '(?i)^C:\\\\Windows\\\\System32' -and $pp -notmatch '(?i)^C:\\\\Windows\\\\explorer.exe')){
                     $susp=$true;$rsn="Suplantación de proceso (Masquerading)";
-                }
+                };
                 if($susp){
-                    $susp_p+=@{pid=$pr.Id;name=$pn;path=$pp;reason=$rsn;cpu=if($pr.CPU){[math]::Round($pr.CPU,1)}else{0}}
-                }
-            }
+                    $pcpu=if($pr.CPU){[math]::Round($pr.CPU,1)}else{0};
+                    $susp_p+=@{pid=$pr.Id;name=$pn;path=$pp;reason=$rsn;cpu=$pcpu};
+                };
+            };
 
             $persist=@();
             foreach($rp in @("HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run")){
@@ -188,30 +185,30 @@ class WindowsPayloadGenerator:
                     $props=Get-ItemProperty $rp -ErrorAction SilentlyContinue;
                     if($props){
                         $props.PSObject.Properties | Where-Object {$_.Name -notmatch '^PS' -and $_.Value} | ForEach-Object {
-                            $persist+=@{type="Registro Run";name=$_.Name;path=($_.Value).ToString();location=$rp}
-                        }
-                    }
-                }
-            }
+                            $persist+=@{type="Registro Run";name=$_.Name;path=($_.Value).ToString();location=$rp};
+                        };
+                    };
+                };
+            };
             $su_dir=[Environment]::GetFolderPath('Startup');
             if(Test-Path $su_dir){
                 Get-ChildItem $su_dir -ErrorAction SilentlyContinue | ForEach-Object {
-                    $persist+=@{type="Carpeta Inicio";name=$_.Name;path=$_.FullName;location="Startup"}
-                }
-            }
+                    $persist+=@{type="Carpeta Inicio";name=$_.Name;path=$_.FullName;location="Startup"};
+                };
+            };
 
-            $conns=Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue | Where-Object {$_.RemoteAddress -notmatch '^(127\\.|10\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[0-1])\\.|::1|0\\.0\\.0\\.0)'} | Select-Object -First 10;
+            $conns=@(Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue | Where-Object {$_.RemoteAddress -notmatch '^(127\\.|10\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[0-1])\\.|::1|0\\.0\\.0\\.0)'} | Select-Object -First 10);
             $susp_conns=@();
             $c2_p=@(4444, 1337, 6667, 8888, 9001, 31337);
             foreach($c in $conns){
                 $is_c2=($c.RemotePort -in $c2_p);
                 $p_own=try{(Get-Process -Id $c.OwningProcess -ErrorAction SilentlyContinue).ProcessName}catch{"Desc"};
-                $susp_conns+=@{remote_ip=$c.RemoteAddress;remote_port=$c.RemotePort;local_port=$c.LocalPort;process=$p_own;suspicious=$is_c2}
-            }
-            $listen_p=Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Select-Object -First 10 | ForEach-Object {
+                $susp_conns+=@{remote_ip=$c.RemoteAddress;remote_port=$c.RemotePort;local_port=$c.LocalPort;process=$p_own;suspicious=$is_c2};
+            };
+            $listen_p=@(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Select-Object -First 10 | ForEach-Object {
                 $p_own=try{(Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName}catch{"Desc"};
                 @{port=$_.LocalPort;ip=$_.LocalAddress;process=$p_own}
-            };
+            });
 
             $hosts_path="$env:windir\\System32\\drivers\\etc\\hosts";
             $hosts_bad=$false;
@@ -219,16 +216,16 @@ class WindowsPayloadGenerator:
                 $ht=Get-Content $hosts_path -ErrorAction SilentlyContinue;
                 if($ht -match '(?i)(microsoft|windowsupdate|virustotal|kaspersky|symantec)'){
                     $hosts_bad=$true;
-                }
-            }
+                };
+            };
 
             $temp_art=@();
             $t_dir=$env:TEMP;
             if(Test-Path $t_dir){
                 Get-ChildItem -Path $t_dir -Include *.exe,*.dll,*.bat,*.vbs,*.ps1 -Recurse -Depth 2 -ErrorAction SilentlyContinue | Where-Object {$_.LastWriteTime -gt (Get-Date).AddDays(-7)} | Select-Object -First 5 | ForEach-Object {
-                    $temp_art+=@{name=$_.Name;path=$_.FullName;size_kb=[math]::Round($_.Length/1KB,1);date=$_.LastWriteTime.ToString('yyyy-MM-dd')}
-                }
-            }
+                    $temp_art+=@{name=$_.Name;path=$_.FullName;size_kb=[math]::Round($_.Length/1KB,1);date=$_.LastWriteTime.ToString('yyyy-MM-dd')};
+                };
+            };
 
             $t_score=0;
             if(-not $av_act){$t_score += 35};
@@ -251,63 +248,23 @@ class WindowsPayloadGenerator:
             $top_p=(Get-Process | Sort-Object CPU -Descending | Select-Object -First 5 | ForEach-Object {"$($_.ProcessName):$([math]::Round($_.CPU,1))s"}) -join ', ';
             $t=@{antivirus_enabled=$av_name;antivirus_active=$av_act;threat_level=$t_lvl;top_cpu_procs=$top_p;listening_ports=($listen_p | ForEach-Object {$_.port}) -join ', ';malware_audit=$malware_audit};
             """
-        elif cat == "LOGS":
-            telemetry_ps = """
-            $events=(Get-WinEvent -FilterHashtable @{LogName='System';Level=1,2} -MaxEvents 3 | ForEach-Object {"[$($_.TimeCreated.ToString('HH:mm'))] $($_.Message.Substring(0,[math]::Min(60,$_.Message.Length)))"}) -join ' | ';
-            $services=(Get-Service | Where-Object {$_.StartType -eq 'Automatic' -and $_.Status -eq 'Stopped'} | Select-Object -First 5 -ExpandProperty Name) -join ', ';
-            $t=@{critical_events=$events;stopped_auto_services=$services};
-            """
         else:
-            # ANALISIS COMPLETO (Consolidated Full Suite)
-            telemetry_ps = """
-            $cs=Get-CimInstance Win32_ComputerSystem;
-            $bios=Get-CimInstance Win32_BIOS;
-            $os=Get-CimInstance Win32_OperatingSystem;
-            $cpu=Get-CimInstance Win32_Processor | Select-Object -First 1;
-            $hw=@{manufacturer=$cs.Manufacturer;model=$cs.Model;serial=$bios.SerialNumber;os_name=$os.Caption;os_version=$os.Version;os_build=$os.BuildNumber;cpu_model=$cpu.Name;ram_total_gb=[math]::Round($cs.TotalPhysicalMemory/1GB,1);ram_free_gb=[math]::Round($os.FreePhysicalMemory/1MB,1)};
-            $cpu_pct=(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average;
-            $ram_pct=[math]::Round((($os.TotalVisibleMemorySize - $os.FreePhysicalMemory)/$os.TotalVisibleMemorySize * 100), 1);
-            $adapters=Get-CimInstance Win32_NetworkAdapterConfiguration | Where-Object {$_.IPEnabled};
-            $nac=($adapters | Where-Object {$_.DefaultIPGateway -and ($_.IPAddress -notlike '10.0.0.*')} | Select-Object -First 1);
-            if(-not $nac){$nac=($adapters | Where-Object {$_.DefaultIPGateway} | Select-Object -First 1)};
-            if(-not $nac){$nac=($adapters | Select-Object -First 1)};
-            $ip=if($nac){$nac.IPAddress[0]}else{$null};
-            $mask=if($nac){$nac.IPSubnet[0]}else{$null};
-            $gw=if($nac -and $nac.DefaultIPGateway){$nac.DefaultIPGateway[0]}else{$null};
-            $dns=if($nac){$nac.DNSServerSearchOrder}else{@()};
-            $mac=if($nac){$nac.MACAddress}else{$null};
-            $dhcp_on=if($nac){$nac.DHCPEnabled}else{$false};
-            $dhcp_srv=if($nac){$nac.DHCPServer}else{$null};
-            $adapter_name=if($nac){$nac.Description}else{$null};
-            $dns_ok=$false;$dns_ms=0;
-            $sw=[System.Diagnostics.Stopwatch]::StartNew();
-            try{$r=[System.Net.Dns]::GetHostAddresses('google.com');if($r){$dns_ok=$true}}catch{};
-            $sw.Stop();$dns_ms=[int]$sw.ElapsedMilliseconds;
-            $http_code=0;$captive=$false;
-            try{$req=[System.Net.WebRequest]::Create('http://www.msftconnecttest.com/connecttest.txt');$req.Timeout=2000;$resp=$req.GetResponse();$http_code=[int]$resp.StatusCode;$resp.Close()}catch{if($_.Exception.Response){$http_code=[int]$_.Exception.Response.StatusCode}};
-            if($http_code -ne 200 -and $http_code -ne 0){$captive=$true};
-            $gw_ping=if($gw){(Test-Connection -TargetName $gw -Count 2 -Quiet)}else{$false};
-            $ext_ping=(Test-Connection -TargetName '8.8.8.8' -Count 2 -Quiet);
-            $av=(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct | Select-Object -First 1 -ExpandProperty displayName);
-            $osi=@{
-                l7_application=@{dns_servers=$dns;dns_ok=$dns_ok;dns_ms=$dns_ms;http_status=$http_code;captive_portal=$captive};
-                l3_network=@{ip=$ip;subnet=$mask;gateway=$gw;ping_gateway=$gw_ping;ping_internet=$ext_ping};
-                l2_datalink=@{adapter=$adapter_name;mac=$mac;dhcp_enabled=$dhcp_on;dhcp_server=$dhcp_srv};
-            };
-            $t=@{cpu_percent=$cpu_pct;ram_percent=$ram_pct;ip=$ip;gateway=$gw;antivirus_enabled=$av;ping_gateway=$gw_ping;hardware=$hw;osi_network=$osi};
-            """
+            # Categorías especializadas (RENDIMIENTO, ESTABILIDAD, ALMACENAMIENTO, PERIFERICOS, DOMINIO) y GENERAL
+            telemetry_ps = build_windows_probe_ps(cat_enum)
 
         script = (
-            f"$ErrorActionPreference='SilentlyContinue';"
-            f"$hw=$null;$osi=$null;$hw_audit=$null;$malware_audit=$null;"
-            f"{telemetry_ps.strip()};"
-            f"$p=@{{os_type='windows';category='{cat}';hostname=$env:COMPUTERNAME;hardware=$hw;hardware_audit=$hw_audit;malware_audit=$malware_audit;osi_network=$osi;telemetry=$t}};"
-            f"$j=ConvertTo-Json -Compress -Depth 5 $p;"
-            f"$b=[System.Text.Encoding]::UTF8.GetBytes($j);"
-            f"try{{Invoke-RestMethod -UseBasicParsing -Uri '{endpoint_uri}' -Method Post -Body $b -ContentType 'application/json; charset=utf-8' -TimeoutSec 10}}catch{{"
+            f"$ErrorActionPreference='SilentlyContinue';\n"
+            f"$hw=$null;$osi=$null;$hw_audit=$null;$malware_audit=$null;\n"
+            f"$perf_audit=$null;$stab_audit=$null;$stor_audit=$null;$periph_audit=$null;$dom_audit=$null;\n"
+            f"{WINDOWS_PS_HELPERS.strip()}\n"
+            f"{telemetry_ps.strip()}\n"
+            f"$p=@{{os_type='windows';category='{cat}';hostname=$env:COMPUTERNAME;hardware=$hw;hardware_audit=$hw_audit;malware_audit=$malware_audit;osi_network=$osi;performance_audit=$perf_audit;stability_audit=$stab_audit;storage_audit=$stor_audit;peripherals_audit=$periph_audit;domain_audit=$dom_audit;telemetry=$t}};\n"
+            f"$j=ConvertTo-Json -Compress -Depth 8 $p;\n"
+            f"$b=[System.Text.Encoding]::UTF8.GetBytes($j);\n"
+            f"try{{Invoke-RestMethod -UseBasicParsing -Uri '{endpoint_uri}' -Method Post -Body $b -ContentType 'application/json; charset=utf-8' -TimeoutSec 10}}catch{{\n"
             f"try{{$wc=New-Object System.Net.WebClient;$wc.Headers.Add('Content-Type','application/json; charset=utf-8');$wc.UploadData('{endpoint_uri}','POST',$b)}}catch{{}}}}"
         )
-        return " ".join(line.strip() for line in script.splitlines() if line.strip())
+        return "\n".join(line.strip() for line in script.splitlines() if line.strip())
 
     @classmethod
     def get_powershell_payload(cls, category: str, server_url: str = "http://10.0.0.1:8000") -> str:
@@ -323,325 +280,58 @@ class WindowsPayloadGenerator:
         return f"powershell -w h -NoProfile -NonInteractive -ep bypass -EncodedCommand {b64_cmd}"
 
 
-class WindowsHIDPlugin(IDiagnosticPlugin):
+class WindowsHIDPlugin(BaseEndpointHIDPlugin):
     """
-    Decoupled plugin that injects Windows diagnostic commands via Rubber Ducky
-    and waits for telemetry report over HTTP.
+    Plugin desacoplado que inyecta comandos de diagnóstico Windows vía USB HID
+    y espera el reporte de telemetría estructurado sobre HTTP.
     """
 
-    def __init__(
-        self,
-        category: str = "ANALISIS COMPLETO",
-        keyboard_layout: str = "es",
-        server_url: str = "http://10.0.0.1:8000",
-        timeout_seconds: float = 25.0,
-        injector: Optional[DuckyInjector] = None,
-        web_server: Optional[Any] = None,
-    ):
-        self._category = category.upper()
-        self._layout = keyboard_layout.lower()
-        self._server_url = server_url
-        self._timeout_seconds = timeout_seconds
-        self._injector = injector or DuckyInjector()
-        self._web_server = web_server
+    _os_key = "WINDOWS"
+    _os_label = "Windows"
+    _name_prefix = "WIN"
+    _network_hint = "Verifique cable y red RNDIS"
 
     @property
     def id(self) -> str:
         return "diag_win_hid"
 
-    @property
-    def name(self) -> str:
-        return f"WIN {self._category[:12]} ({self._layout.upper()})"
-
-    @property
-    def category(self) -> str:
-        return "ENDPOINTS"
-
-    def set_context(self, category: str, layout: str, web_server: Optional[Any] = None) -> None:
-        """Dynamically updates execution context."""
-        self._category = category.upper()
-        self._layout = layout.lower()
-        if web_server:
-            self._web_server = web_server
-            if hasattr(web_server, "base_url") and web_server.base_url:
-                self._server_url = web_server.base_url
-
-    def run(self, **kwargs) -> DiagnosticResult:
-        progress_cb: Optional[Callable[[str, float], None]] = kwargs.get("progress_callback")
-        start_time = time.monotonic()
-
-        # Step 0: Validate hardware connection before starting
-        is_ready, not_ready_details = self._injector.check_ready()
-        if not is_ready:
-            return DiagnosticResult(
-                plugin_name=self.name,
-                target_identifier=f"Windows ({self._layout.upper()})",
-                status=DiagnosticStatus.FAILED,
-                overall_status=Severity.WARNING,
-                summary=not_ready_details[0] if not_ready_details else "USB no listo",
-                details=not_ready_details,
-            )
-
-        # Step 1: Prepare Payload
-        if progress_cb:
-            progress_cb("Generando payload...", 0.1)
-
-        payload_cmd = WindowsPayloadGenerator.get_powershell_payload(
-            category=self._category,
+    def _build_stager_payload(self, category: EndpointCategory) -> str:
+        return WindowsPayloadGenerator.get_powershell_payload(
+            category=category.value,
             server_url=self._server_url,
         )
 
-        # Capture watermark before HID typing to eliminate race conditions
-        watermark = self._web_server.get_report_watermark() if self._web_server else 0
-
-        # Step 2: Inject via USB HID
-        if progress_cb:
-            progress_cb("Inyectando HID...", 0.3)
-
-        try:
-            # Emulate GUI + r to open Windows Run dialog
-            self._injector.press_combination("gui", "r")
+    def _inject_stager(self, payload_cmd: str) -> None:
+        # Emulate GUI + r to open Windows Run dialog
+        self._injector.press_combination("gui", "r")
+        if not self._injector.dry_run:
             time.sleep(0.8)
-
-            # Write PowerShell execution string and press ENTER
-            self._injector.write_text(payload_cmd, layout=self._layout)
+        # Write PowerShell execution string and press ENTER
+        self._injector.write_text(payload_cmd, layout=self._layout)
+        if not self._injector.dry_run:
             time.sleep(0.2)
-            self._injector.press_key("enter")
+        self._injector.press_key("enter")
 
-        except Exception as inj_ex:
-            logger.error(f"HID injection failed: {inj_ex}")
-            if not self._injector.dry_run:
-                err_str = str(inj_ex).lower()
-                if "timeout" in err_str or "no responde" in err_str:
-                    details = ["Host no acepta HID", "Verifique cable de datos", "Use puerto USB (no PWR)"]
-                    summary = "Timeout USB HID"
-                elif "desconectado" in err_str:
-                    details = ["Cable desconectado", "Conecte puerto USB a PC", "Use cable de datos"]
-                    summary = "USB desconectado"
-                else:
-                    formatted = format_oled_error(inj_ex, context="HID", fallback_title="FALLO DE INYECCION")
-                    details = formatted.lines
-                    summary = formatted.title
+    def _build_dry_run_payload(self, category: EndpointCategory) -> Dict[str, Any]:
+        return build_windows_dry_run_payload(category)
 
-                return DiagnosticResult(
-                    plugin_name=self.name,
-                    target_identifier=f"Windows ({self._layout.upper()})",
-                    status=DiagnosticStatus.FAILED,
-                    overall_status=Severity.CRITICAL,
-                    summary=summary,
-                    details=details,
-                )
-
-        # Step 3: Await Telemetry over HTTP
-        if progress_cb:
-            progress_cb("Esperando telemetría...", 0.6)
-
-        report = None
-        if self._web_server:
-            report = self._web_server.wait_for_report(watermark=watermark, timeout_seconds=self._timeout_seconds)
-
-        # If in dry-run or simulated without receiving report
-        if not report:
-            if self._injector.dry_run:
-                if progress_cb:
-                    progress_cb("Simulando reporte...", 0.85)
-                time.sleep(0.5)
-                report_data = {
-                    "os_type": "WINDOWS",
-                    "category": self._category,
-                    "hostname": "WIN-MOCK-HOST",
-                    "hardware": {
-                        "manufacturer": "Dell Inc.",
-                        "model": "OptiPlex 7090",
-                        "serial": "8X7Y6Z1",
-                        "os_name": "Microsoft Windows 11 Pro",
-                        "os_version": "10.0.22631",
-                        "cpu_model": "11th Gen Intel(R) Core(TM) i7-11700 @ 2.50GHz",
-                        "ram_total_gb": 16.0,
-                        "ram_free_gb": 9.4,
-                    },
-                    "osi_network": {
-                        "l7_application": {
-                            "dns_servers": ["10.0.0.1", "8.8.8.8"],
-                            "dns_ok": True,
-                            "dns_ms": 14,
-                            "http_status": 200,
-                            "captive_portal": False,
-                        },
-                        "l6_l5_session": {
-                            "domain_joined": True,
-                            "domain_name": "CORP.LOCAL",
-                            "active_tcp_conns": 24,
-                        },
-                        "l4_transport": {
-                            "gateway_port53_open": True,
-                            "internet_port443_open": True,
-                        },
-                        "l3_network": {
-                            "ip": "192.168.1.145",
-                            "subnet": "255.255.255.0",
-                            "gateway": "192.168.1.1",
-                            "ping_gateway": True,
-                            "ping_internet": True,
-                            "mtu": 1500,
-                            "traceroute_hops": [[1, "192.168.1.1"], [2, "10.50.0.1"], [3, "8.8.8.8"]],
-                        },
-                        "l2_datalink": {
-                            "adapter": "Intel Ethernet Connection I219-LM",
-                            "mac": "00:1A:2B:3C:4D:5E",
-                            "dhcp_enabled": True,
-                            "dhcp_server": "192.168.1.1",
-                            "gateway_arp": "E0:5A:02:11:22:33",
-                            "wifi": {"is_wifi": False},
-                        },
-                        "l1_physical": {
-                            "link_speed": "1 Gbps",
-                            "status": "Up",
-                        },
-                    },
-                    "hardware_audit": {
-                        "system": {
-                            "manufacturer": "Dell Inc.",
-                            "model": "OptiPlex 7090",
-                            "serial": "8X7Y6Z1",
-                            "board_mfr": "Dell Inc.",
-                            "board_product": "0K375V",
-                            "bios_version": "1.14.0",
-                            "bios_date": "2023-04-12",
-                            "os_name": "Microsoft Windows 11 Pro",
-                            "os_build": "22631",
-                        },
-                        "cpu": {
-                            "name": "11th Gen Intel(R) Core(TM) i7-11700 @ 2.50GHz",
-                            "cores": 8,
-                            "threads": 16,
-                            "max_mhz": 4900,
-                            "current_mhz": 2500,
-                            "load_pct": 18.5,
-                        },
-                        "memory": {
-                            "total_gb": 16.0,
-                            "free_gb": 9.4,
-                            "used_gb": 6.6,
-                            "usage_pct": 41.2,
-                            "slots_total": 4,
-                            "slots_used": 2,
-                            "dimms": [
-                                {"slot": "DIMM1", "size_gb": 8.0, "speed_mhz": 3200, "mfr": "SK Hynix", "part": "HMA81GU6CJR8N-XN"},
-                                {"slot": "DIMM2", "size_gb": 8.0, "speed_mhz": 3200, "mfr": "SK Hynix", "part": "HMA81GU6CJR8N-XN"},
-                            ],
-                        },
-                        "storage": {
-                            "physical_drives": [
-                                {"model": "NVMe KIOXIA 512GB", "size_gb": 476.9, "bus": "NVMe", "smart_fail": False}
-                            ],
-                            "volumes": [
-                                {"drive": "C:", "fs": "NTFS", "size_gb": 476.1, "free_gb": 312.4, "free_pct": 65.6}
-                            ],
-                        },
-                        "graphics": [
-                            {"name": "Intel(R) UHD Graphics 750", "driver": "31.0.101.4575", "vram_mb": 1024, "res": "1920 x 1080 x 32-bit"}
-                        ],
-                        "battery": None,
-                    },
-                    "malware_audit": {
-                        "defenses": {
-                            "antivirus_name": "Microsoft Defender Antivirus",
-                            "antivirus_active": True,
-                            "firewall_enabled": True,
-                        },
-                        "suspicious_processes": [],
-                        "persistence": [
-                            {"type": "Registro Run", "name": "OneDrive", "path": "C:\\Users\\User\\AppData\\Local\\Microsoft\\OneDrive\\OneDrive.exe /background", "location": "HKCU"}
-                        ],
-                        "network_c2": {
-                            "listening_ports": [
-                                {"port": 135, "ip": "0.0.0.0", "process": "svchost"},
-                                {"port": 445, "ip": "0.0.0.0", "process": "System"},
-                            ],
-                            "established_connections": [],
-                            "hosts_file_hijack": False,
-                        },
-                        "recent_artifacts": [],
-                        "threat_score": 0,
-                        "threat_level": "BAJO",
-                    },
-                    "telemetry": {
-                        "cpu_percent": 18.5,
-                        "ram_percent": 45.2,
-                        "ip": "192.168.1.145",
-                        "gateway": "192.168.1.1",
-                        "mac": "00:1A:2B:3C:4D:5E",
-                        "ping_gateway": True,
-                        "ping_internet": True,
-                        "antivirus_enabled": "Microsoft Defender Antivirus",
-                        "threat_level": "BAJO",
-                    },
-                }
-                rep_id = (
-                    self._web_server.store_local_report(
-                        os_type="WINDOWS",
-                        category=self._category,
-                        hostname="WIN-MOCK-HOST",
-                        telemetry=report_data["telemetry"],
-                        hardware=report_data["hardware"],
-                        hardware_audit=report_data["hardware_audit"],
-                        malware_audit=report_data["malware_audit"],
-                        osi_network=report_data["osi_network"],
-                    )
-                    if self._web_server
-                    else "mock-win"
-                )
-                report = type("StoredReportMock", (), {
-                    "report_id": rep_id,
-                    "hostname": "WIN-MOCK-HOST",
-                    "os_type": "WINDOWS",
-                    "category": self._category,
-                    "hardware": report_data["hardware"],
-                    "hardware_audit": report_data["hardware_audit"],
-                    "malware_audit": report_data["malware_audit"],
-                    "osi_network": report_data["osi_network"],
-                    "telemetry": report_data["telemetry"],
-                    "overall_status": "OK",
-                    "ai_analysis": None,
-                })()
-
-        if not report:
-            return DiagnosticResult(
-                plugin_name=self.name,
-                target_identifier=f"Windows ({self._layout.upper()})",
-                status=DiagnosticStatus.FAILED,
-                overall_status=Severity.WARNING,
-                summary="Timeout esperando reporte",
-                details=["No se recibió HTTP POST", "Verifique cable y red RNDIS"],
-            )
-
-        # Step 4: Build Metrics & Result
-        if progress_cb:
-            progress_cb("Procesando métricas...", 0.95)
-
-        metrics: List[DiagnosticMetric] = []
-        details: List[str] = [
-            f"Host: {getattr(report, 'hostname', 'Windows')[:14]}",
-            f"Cat:  {self._category[:14]}",
-        ]
-
-        hw_data = getattr(report, "hardware", {}) or getattr(report, "telemetry", {}).get("hardware", {})
-        if hw_data:
-            mfr = hw_data.get("manufacturer") or ""
-            model = hw_data.get("model") or "PC"
-            hw_str = f"{mfr} {model}".strip()[:18]
-            metrics.append(DiagnosticMetric(name="Equipo", value=hw_str, status=Severity.INFO))
-            details.append(f"Eq:   {hw_str[:14]}")
-
-        osi_data = getattr(report, "osi_network", {}) or getattr(report, "telemetry", {}).get("osi_network", {})
-        hw_audit = getattr(report, "hardware_audit", {}) or getattr(report, "telemetry", {}).get("hardware_audit", {})
-        malware_audit = getattr(report, "malware_audit", {}) or getattr(report, "telemetry", {}).get("malware_audit", {})
-        t_data = getattr(report, "telemetry", {})
+    def _extract_legacy_category_metrics(
+        self,
+        category: EndpointCategory,
+        report: Any,
+        hw_data: Dict[str, Any],
+        osi_data: Dict[str, Any],
+        hw_audit: Dict[str, Any],
+        malware_audit: Dict[str, Any],
+        telemetry: Dict[str, Any],
+        metrics: List[DiagnosticMetric],
+        details: List[str],
+    ) -> Tuple[List[DiagnosticMetric], List[str], Severity]:
+        t_data = telemetry
         overall_severity = Severity.OK
 
         # Dedicated Hardware category processing
-        if (self._category == "HARDWARE" or "HARDWARE" in self._category) and hw_audit:
+        if category == EndpointCategory.HARDWARE and hw_audit:
             cpu_info = hw_audit.get("cpu", {})
             c_load = cpu_info.get("load_pct") or t_data.get("cpu_percent") or 0
             c_cores = cpu_info.get("cores")
@@ -663,6 +353,8 @@ class WindowsHIDPlugin(IDiagnosticPlugin):
 
             storage_info = hw_audit.get("storage", {})
             p_drives = storage_info.get("physical_drives", [])
+            if isinstance(p_drives, dict):
+                p_drives = [p_drives]
             smart_failed = any(d.get("smart_fail") is True for d in p_drives if isinstance(d, dict))
             if smart_failed:
                 metrics.append(DiagnosticMetric(name="Salud SMART", value="FALLO DETECTADO", status=Severity.CRITICAL))
@@ -671,7 +363,11 @@ class WindowsHIDPlugin(IDiagnosticPlugin):
                 metrics.append(DiagnosticMetric(name="Salud SMART", value="Correcto (OK)", status=Severity.OK))
 
             vols = storage_info.get("volumes", [])
+            if isinstance(vols, dict):
+                vols = [vols]
             for v in vols:
+                if not isinstance(v, dict):
+                    continue
                 drv = v.get("drive", "Disco")
                 f_gb = v.get("free_gb", 0)
                 f_pct = v.get("free_pct", 100)
@@ -692,7 +388,7 @@ class WindowsHIDPlugin(IDiagnosticPlugin):
                 f"SMR: {'ALERTA' if smart_failed else 'OK'} DSK:{len(vols)}"[:14],
             ]
         # Dedicated Malware category processing
-        elif (self._category == "MALWARE" or "MALWARE" in self._category) and malware_audit:
+        elif category == EndpointCategory.MALWARE and malware_audit:
             def_info = malware_audit.get("defenses", {})
             av_name = def_info.get("antivirus_name") or t_data.get("antivirus_enabled") or "Ninguno"
             av_act = def_info.get("antivirus_active") if "antivirus_active" in def_info else (av_name != "Ninguno")
@@ -731,7 +427,7 @@ class WindowsHIDPlugin(IDiagnosticPlugin):
                 f"Riesgo: {th_lvl}"[:14],
             ]
         else:
-            # General / Network / Logs metrics
+            # General / Network metrics
             cpu = t_data.get("cpu_percent")
             if cpu is not None:
                 c_val = f"{cpu}%"
@@ -777,17 +473,16 @@ class WindowsHIDPlugin(IDiagnosticPlugin):
             if av:
                 metrics.append(DiagnosticMetric(name="Antivirus", value=str(av)[:15], status=Severity.OK))
 
-        elapsed_ms = int((time.monotonic() - start_time) * 1000)
+            root_use = t_data.get("root_disk_use_pct")
+            if root_use is not None:
+                r_pct = safe_float(root_use)
+                d_sev = Severity.CRITICAL if r_pct >= 95 else (Severity.WARNING if r_pct >= 85 else Severity.OK)
+                overall_severity = promote_severity(overall_severity, d_sev)
+                metrics.append(DiagnosticMetric(name="Disco C:", value=f"{r_pct:.0f}% usado", status=d_sev))
 
-        return DiagnosticResult(
-            plugin_name=self.name,
-            target_identifier=f"Windows ({getattr(report, 'hostname', 'PC')})",
-            execution_time_ms=elapsed_ms,
-            status=DiagnosticStatus.SUCCESS,
-            overall_status=overall_severity,
-            summary=f"Diagnóstico {self._category} OK" if overall_severity != Severity.CRITICAL else f"Diagnóstico {self._category} CON ALERTAS",
-            details=details[:4],
-            metrics=metrics,
-            raw_output=json.dumps(t_data),
-            metadata={"report_id": getattr(report, "report_id", "latest"), "os_type": "WINDOWS"},
-        )
+            crit_24h = t_data.get("critical_events_24h")
+            if crit_24h is not None and int(safe_float(crit_24h)) > 0:
+                overall_severity = promote_severity(overall_severity, Severity.WARNING)
+                metrics.append(DiagnosticMetric(name="Eventos Crit 24h", value=str(int(safe_float(crit_24h))), status=Severity.WARNING))
+
+        return metrics, details[:4], overall_severity

@@ -1,9 +1,12 @@
 """
-REI - USB Mode Manager (core/usb_modes.py)
-Manages USB controller profiles:
-- MODO_NORMAL: Standard USB Host / Storage mode (dwc2,dr_mode=host).
-- MODO_TECLADO_HID: USB Gadget HID Keyboard (dwc2,dr_mode=peripheral, libcomposite).
-Supports safe simulation in development (REI_DRY_RUN=1).
+REI - Gestor de Modos USB (core/usb_modes.py)
+Administra los 3 perfiles del controlador USB OTG:
+- MODO_NORMAL: Modo Host estándar para consola serial, teclado USB o hubs (dwc2,dr_mode=host).
+- MODO_TECLADO_HID_LINUX: Gadget compuesto ECM + Teclado HID (dwc2,dr_mode=peripheral).
+- MODO_TECLADO_HID_WIN: Gadget compuesto RNDIS (MS OS 1.0) + Teclado HID (dwc2,dr_mode=peripheral).
+Tras aplicar cualquiera de los 3 perfiles, REI apaga el sistema de forma segura
+para que el nuevo dr_mode y los descriptores USB se inicialicen limpios al encender.
+Soporta simulación segura en desarrollo (REI_DRY_RUN=1).
 """
 
 from enum import Enum
@@ -368,10 +371,11 @@ chmod 666 /dev/hidg0 2>/dev/null || true
                 check=False,
             )
 
-    def set_mode(self, target_mode: USBMode) -> Tuple[bool, str]:
+    def set_mode(self, target_mode: USBMode, apply_runtime: bool = False) -> Tuple[bool, str]:
         """
-        Transitions the system to the requested USB mode.
-        Returns (success: bool, status_message: str).
+        Configura y persiste el perfil USB solicitado (NORMAL, HID_LINUX o HID_WINDOWS)
+        dejando el sistema listo para apagarse de forma segura antes del próximo encendido.
+        Retorna (exito: bool, mensaje_estado: str).
         """
         logger.info(f"Transitioning USB mode to: {target_mode.value}")
 
@@ -403,7 +407,7 @@ chmod 666 /dev/hidg0 2>/dev/null || true
                 subprocess.run("sudo systemctl daemon-reload", shell=True, check=False)
 
             if target_mode == USBMode.NORMAL:
-                # Configure Host mode (Pure Host for external antenna / keyboard)
+                # Configure Host mode (Pure Host for external antenna / keyboard / serial console)
                 self._write_boot_dwc2(cfg, "dtoverlay=dwc2,dr_mode=host")
                 subprocess.run("sudo systemctl disable usb_gadget.service", shell=True, stderr=subprocess.DEVNULL, check=False)
                 subprocess.run("sudo systemctl stop usb_gadget.service", shell=True, stderr=subprocess.DEVNULL, check=False)
@@ -418,7 +422,13 @@ chmod 666 /dev/hidg0 2>/dev/null || true
                     check=False
                 )
 
-                logger.info("USB controller configured as Pure Host.")
+                if hasattr(os, "sync"):
+                    try:
+                        os.sync()
+                    except OSError as sync_ex:
+                        logger.debug(f"os.sync warning after USB NORMAL switch: {sync_ex}")
+
+                logger.info("USB controller configured as Pure Host (ready for poweroff).")
                 return True, "Modo Host (Normal) configurado con exito."
 
             else:
@@ -443,14 +453,22 @@ chmod 666 /dev/hidg0 2>/dev/null || true
 
                 mode_label = "Windows" if target_mode == USBMode.HID_WINDOWS else "Linux"
 
-                # Execute gadget script directly in runtime
-                res = subprocess.run(f"sudo /bin/bash {gadget_script}", shell=True, capture_output=True, text=True)
-                if res.returncode == 0:
-                    logger.info(f"USB Composite ({mode_label}) gadget initialized successfully.")
-                    return True, f"Modo Teclado HID ({mode_label}) configurado con exito."
-                else:
-                    logger.warning(f"Gadget execution note: {res.stderr[:60]}")
-                    return True, f"Modo Teclado HID ({mode_label}) configurado con exito."
+                if apply_runtime:
+                    # Opcional: ejecutar script en caliente solo si el llamador no apagará el equipo
+                    res = subprocess.run(f"sudo /bin/bash {gadget_script}", shell=True, capture_output=True, text=True)
+                    if res.returncode == 0:
+                        logger.info(f"USB Composite ({mode_label}) gadget initialized in runtime.")
+                    else:
+                        logger.warning(f"Gadget execution note: {res.stderr[:60]}")
+
+                if hasattr(os, "sync"):
+                    try:
+                        os.sync()
+                    except OSError as sync_ex:
+                        logger.debug(f"os.sync warning after USB HID switch: {sync_ex}")
+
+                logger.info(f"USB Composite ({mode_label}) configured for next boot (ready for poweroff).")
+                return True, f"Modo Teclado HID ({mode_label}) configurado con exito."
 
         except Exception as ex:
             logger.exception(f"Error switching USB mode: {ex}")

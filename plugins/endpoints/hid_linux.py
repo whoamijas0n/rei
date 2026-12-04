@@ -5,19 +5,23 @@ for Linux endpoints with automated JSON exfiltration to REI's local FastAPI serv
 """
 
 import base64
-import json
 import logging
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.ducky import DuckyInjector
-from core.errors import format_oled_error
-from core.interfaces import (
-    DiagnosticMetric,
-    DiagnosticResult,
-    DiagnosticStatus,
-    IDiagnosticPlugin,
-    Severity,
+from core.interfaces import DiagnosticMetric, Severity
+from plugins.endpoints.base import (
+    BaseEndpointHIDPlugin,
+    EndpointCategory,
+    normalize_endpoint_category,
+    promote_severity,
+    safe_float,
+)
+from plugins.endpoints.linux_probes import (
+    LINUX_SH_HELPERS,
+    build_linux_dry_run_payload,
+    build_linux_probe_sh,
 )
 
 logger = logging.getLogger("REI.Plugins.Endpoints.Linux")
@@ -31,17 +35,8 @@ class LinuxPayloadGenerator:
 
     @classmethod
     def normalize_category(cls, category: str) -> str:
-        """Normalizes diagnostic category names to standard canonical tokens."""
-        cat = category.upper().strip()
-        if "RED" in cat or "CONEXION" in cat or "NETWORK" in cat:
-            return "RED"
-        elif "HARDWARE" in cat or "CPU" in cat:
-            return "HARDWARE"
-        elif "MALWARE" in cat or "VIRUS" in cat or "PROCESOS" in cat:
-            return "MALWARE"
-        elif "OTROS" in cat or "LOGS" in cat or "REGISTROS" in cat:
-            return "LOGS"
-        return "COMPLETO"
+        """Normaliza los nombres de categoría de diagnóstico al token canónico."""
+        return normalize_endpoint_category(category).value
 
     @classmethod
     def get_bash_script(cls, category: str, server_url: str = "http://10.0.0.1:8000") -> str:
@@ -49,7 +44,8 @@ class LinuxPayloadGenerator:
         Returns the raw Bash script that gathers telemetry and posts JSON via curl or wget.
         Escapes and cleans outputs to ensure 100% valid JSON payload.
         """
-        cat = cls.normalize_category(category)
+        cat_enum = normalize_endpoint_category(category)
+        cat = cat_enum.value
         endpoint_uri = f"{server_url.rstrip('/')}/api/v1/endpoint/report"
 
         if cat == "RED":
@@ -66,14 +62,15 @@ class LinuxPayloadGenerator:
                 "carrier=$(cat /sys/class/net/$iface/carrier 2>/dev/null | tr -d '\"\\\\\\r\\n' || echo '1');"
                 "mtu=$(cat /sys/class/net/$iface/mtu 2>/dev/null | tr -d '\"\\\\\\r\\n' || echo '1500');"
                 "dns=$(grep nameserver /etc/resolv.conf 2>/dev/null | awk '{print $2}' | tr '\\n' ',' | sed 's/,$//' | tr -d '\"\\\\\\r');"
-                "dns_ok=$(getent ahosts google.com >/dev/null 2>&1 && echo true || echo false);"
-                "http_code=$(curl -s -o /dev/null -w \"%{http_code}\" --max-time 2 http://connectivitycheck.gstatic.com/generate_204 2>/dev/null || echo 0);"
+                "dns_ok=$(rt 2 getent ahosts google.com >/dev/null 2>&1 && echo true || echo false);"
+                "http_code=$(curl -s -o /dev/null -w \"%{http_code}\" --max-time 2 http://connectivitycheck.gstatic.com/generate_204 2>/dev/null | tr -cd '0-9' | sed 's/^0*//');"
+                "http_code=${http_code:-0};"
                 "captive=$( [ \"$http_code\" != \"204\" ] && [ \"$http_code\" != \"200\" ] && [ \"$http_code\" != \"0\" ] && echo true || echo false );"
                 "tcp_conns=$(ss -t state established 2>/dev/null | wc -l | tr -d ' ' || echo 0);"
                 "ping_gw=$( [ -n \"$gw\" ] && ping -c 2 -W 1 \"$gw\" >/dev/null 2>&1 && echo true || echo false );"
                 "ping_ext=$(ping -c 2 -W 1 8.8.8.8 >/dev/null 2>&1 && echo true || echo false );"
                 "gw_rtt=$( [ -n \"$gw\" ] && ping -c 2 -W 1 \"$gw\" 2>/dev/null | awk -F'/' '/rtt/ {print $5}' | tr -d '\"\\\\\\r\\n' || echo '0' );"
-                "hops=$(traceroute -n -q 1 -w 1 -m 4 8.8.8.8 2>/dev/null | awk 'NR>1 {print $1\":\"$2}' | tr '\\n' ';' | sed 's/;$//' | tr -d '\"\\\\\\r');"
+                "hops=$(rt 4 traceroute -n -q 1 -w 1 -m 4 8.8.8.8 2>/dev/null | awk 'NR>1 {print $1\":\"$2}' | tr '\\n' ';' | sed 's/;$//' | tr -d '\"\\\\\\r');"
                 "arp_gw=$( [ -n \"$gw\" ] && ip neigh show \"$gw\" 2>/dev/null | awk '{print $5}' | head -n 1 | tr -d '\"\\\\\\r\\n' || echo '' );"
                 "wifi_ssid=$(iwgetid -r 2>/dev/null || nmcli -t -f active,ssid dev wifi 2>/dev/null | grep -E '^(sí|yes):' | cut -d: -f2 | head -n 1 | tr -d '\"\\\\\\r\\n');"
                 "wifi_sig=$(nmcli -t -f in-use,signal dev wifi 2>/dev/null | grep '^\\*' | cut -d: -f2 | head -n 1 | tr -d '\"\\\\\\r\\n' || echo '');"
@@ -183,28 +180,9 @@ class LinuxPayloadGenerator:
                 "top_p=$(ps -eo comm,%cpu --sort=-%cpu 2>/dev/null | head -n 6 | tail -n +2 | tr -d '\"\\\\\\r\\n' | tr '\\n' ',' | sed 's/,$//');"
                 "t=\"{\\\"antivirus_enabled\\\":\\\"$av_name\\\",\\\"antivirus_active\\\":$av_act,\\\"threat_level\\\":\\\"$t_lvl\\\",\\\"top_cpu_procs\\\":\\\"$top_p\\\",\\\"malware_audit\\\":$malware_audit}\";"
             )
-        elif cat == "LOGS":
-            telemetry_sh = (
-                "failed=$(systemctl --failed --no-legend 2>/dev/null | awk '{print $2}' | tr -d '\"\\\\\\r\\n' | tr '\\n' ',' | sed 's/,$//');"
-                "disk=$(df -h / 2>/dev/null | awk 'NR==2 {print $5}' | tr -d '\"\\\\\\r\\n');"
-                "t=\"{\\\"failed_services\\\":\\\"$failed\\\",\\\"disk_usage\\\":\\\"$disk\\\"}\";"
-            )
         else:
-            # ANALISIS COMPLETO (Consolidated Full Suite)
-            telemetry_sh = (
-                "cpu=$(top -bn1 2>/dev/null | grep 'Cpu(s)' | awk '{print $2 + $4}' | cut -d'.' -f1 | tr -d '\"\\\\\\r\\n');"
-                "ram=$(free 2>/dev/null | grep Mem | awk '{printf(\"%.1f\", $3/$2 * 100.0)}' | tr -d '\"\\\\\\r\\n');"
-                "def_rt=$(ip -4 route show default 2>/dev/null | grep -v '10.0.0.' | head -n 1);"
-                "if [ -z \"$def_rt\" ]; then def_rt=$(ip -4 route show default 2>/dev/null | head -n 1); fi;"
-                "gw=$(echo \"$def_rt\" | awk '{for(i=1;i<=NF;i++) if($i==\"via\") print $(i+1); else if($i==\"default\" && $(i+1)!=\"dev\") print $3}' | head -n 1 | tr -d '\"\\\\\\r\\n');"
-                "iface=$(echo \"$def_rt\" | awk '{for(i=1;i<=NF;i++) if($i==\"dev\") print $(i+1)}' | head -n 1 | tr -d '\"\\\\\\r\\n');"
-                "ip=$(ip -4 addr show dev \"$iface\" 2>/dev/null | grep inet | awk '{print $2}' | head -n 1 | tr -d '\"\\\\\\r\\n');"
-                "if [ -z \"$ip\" ]; then ip=$(ip -4 addr show up 2>/dev/null | grep -v '127.0.0.1' | grep inet | awk '{print $2}' | head -n 1 | tr -d '\"\\\\\\r\\n'); fi;"
-                "mac=$(cat /sys/class/net/$iface/address 2>/dev/null | tr -d '\"\\\\\\r\\n');"
-                "ping_gw=$( [ -n \"$gw\" ] && ping -c 2 -W 1 \"$gw\" >/dev/null 2>&1 && echo true || echo false );"
-                "osi=\"{\\\"l3_network\\\":{\\\"ip\\\":\\\"$ip\\\",\\\"gateway\\\":\\\"$gw\\\",\\\"ping_gateway\\\":$ping_gw},\\\"l2_datalink\\\":{\\\"interface\\\":\\\"$iface\\\",\\\"mac\\\":\\\"$mac\\\"}}\";"
-                "t=\"{\\\"cpu_percent\\\":${cpu:-0},\\\"ram_percent\\\":${ram:-0},\\\"ip\\\":\\\"$ip\\\",\\\"gateway\\\":\\\"$gw\\\",\\\"mac\\\":\\\"$mac\\\",\\\"ping_gateway\\\":$ping_gw,\\\"hardware\\\":$hw,\\\"osi_network\\\":$osi}\";"
-            )
+            # Categorías especializadas (RENDIMIENTO, ESTABILIDAD, ALMACENAMIENTO, PERIFERICOS, DOMINIO) y GENERAL
+            telemetry_sh = build_linux_probe_sh(cat_enum)
 
         hw_sh = (
             "mfr=$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || cat /proc/cpuinfo 2>/dev/null | grep -m1 'Hardware' | cut -d: -f2 | xargs || echo 'Linux');"
@@ -215,17 +193,23 @@ class LinuxPayloadGenerator:
             "cpu_m=$(lscpu 2>/dev/null | grep 'Model name' | cut -d: -f2 | xargs || cat /proc/cpuinfo 2>/dev/null | grep -m1 'model name' | cut -d: -f2 | xargs || echo 'CPU');"
             "ram_t=$(free -m 2>/dev/null | awk '/Mem:/ {printf(\"%.1f\", $2/1024)}' || echo '0');"
             "ram_f=$(free -m 2>/dev/null | awk '/Mem:/ {printf(\"%.1f\", $7/1024)}' || echo '0');"
-            "hw=\"{\\\"manufacturer\\\":\\\"$mfr\\\",\\\"model\\\":\\\"$model\\\",\\\"serial\\\":\\\"$serial\\\",\\\"os_name\\\":\\\"$os_name\\\",\\\"kernel\\\":\\\"$kernel\\\",\\\"cpu_model\\\":\\\"$cpu_m\\\",\\\"ram_total_gb\\\":$ram_t,\\\"ram_free_gb\\\":$ram_f}\";"
+            "hw=\"{\\\"manufacturer\\\":\\\"$(je \"$mfr\")\\\",\\\"model\\\":\\\"$(je \"$model\")\\\",\\\"serial\\\":\\\"$(je \"$serial\")\\\",\\\"os_name\\\":\\\"$(je \"$os_name\")\\\",\\\"kernel\\\":\\\"$(je \"$kernel\")\\\",\\\"cpu_model\\\":\\\"$(je \"$cpu_m\")\\\",\\\"ram_total_gb\\\":$(jn \"$ram_t\"),\\\"ram_free_gb\\\":$(jn \"$ram_f\")}\";"
         )
 
         script = (
+            f"{LINUX_SH_HELPERS}"
             f"hn=$(hostname 2>/dev/null | tr -d '\"\\\\\\r\\n' || echo 'linux-client');"
             f"{hw_sh}"
             f"osi=\"{{}}\";"
             f"hw_audit=\"{{}}\";"
             f"malware_audit=\"{{}}\";"
+            f"perf_audit=\"{{}}\";"
+            f"stab_audit=\"{{}}\";"
+            f"stor_audit=\"{{}}\";"
+            f"periph_audit=\"{{}}\";"
+            f"dom_audit=\"{{}}\";"
             f"{telemetry_sh}"
-            f"p=\"{{\\\"os_type\\\":\\\"linux\\\",\\\"category\\\":\\\"{cat}\\\",\\\"hostname\\\":\\\"$hn\\\",\\\"hardware\\\":$hw,\\\"hardware_audit\\\":$hw_audit,\\\"malware_audit\\\":$malware_audit,\\\"osi_network\\\":$osi,\\\"telemetry\\\":$t}}\";"
+            f"p=\"{{\\\"os_type\\\":\\\"linux\\\",\\\"category\\\":\\\"{cat}\\\",\\\"hostname\\\":\\\"$(je \"$hn\")\\\",\\\"hardware\\\":$hw,\\\"hardware_audit\\\":$hw_audit,\\\"malware_audit\\\":$malware_audit,\\\"osi_network\\\":$osi,\\\"performance_audit\\\":$perf_audit,\\\"stability_audit\\\":$stab_audit,\\\"storage_audit\\\":$stor_audit,\\\"peripherals_audit\\\":$periph_audit,\\\"domain_audit\\\":$dom_audit,\\\"telemetry\\\":$t}}\";"
             f"curl -s -m 10 -X POST -H 'Content-Type: application/json' -d \"$p\" {endpoint_uri} >/dev/null 2>&1 || wget -q --timeout=10 --header='Content-Type: application/json' --post-data=\"$p\" -O- {endpoint_uri} >/dev/null 2>&1"
         )
         return script
@@ -241,318 +225,59 @@ class LinuxPayloadGenerator:
         return f"(curl -s -m 5 {url}||wget -qO- {url})|sh >/dev/null 2>&1 & disown"
 
 
-class LinuxHIDPlugin(IDiagnosticPlugin):
+class LinuxHIDPlugin(BaseEndpointHIDPlugin):
     """
-    Decoupled plugin that injects Linux diagnostic commands via Rubber Ducky
-    and waits for telemetry report over HTTP.
+    Plugin desacoplado que inyecta comandos de diagnóstico Linux vía USB HID
+    y espera el reporte de telemetría estructurado sobre HTTP.
     """
 
-    def __init__(
-        self,
-        category: str = "ANALISIS COMPLETO",
-        keyboard_layout: str = "es",
-        server_url: str = "http://10.0.0.1:8000",
-        timeout_seconds: float = 25.0,
-        injector: Optional[DuckyInjector] = None,
-        web_server: Optional[Any] = None,
-    ):
-        self._category = category.upper()
-        self._layout = keyboard_layout.lower()
-        self._server_url = server_url
-        self._timeout_seconds = timeout_seconds
-        self._injector = injector or DuckyInjector()
-        self._web_server = web_server
+    _os_key = "LINUX"
+    _os_label = "Linux"
+    _name_prefix = "LINUX"
+    _network_hint = "Verifique cable y red RNDIS/ECM"
 
     @property
     def id(self) -> str:
         return "diag_linux_hid"
 
-    @property
-    def name(self) -> str:
-        return f"LINUX {self._category[:12]} ({self._layout.upper()})"
-
-    @property
-    def category(self) -> str:
-        return "ENDPOINTS"
-
-    def set_context(self, category: str, layout: str, web_server: Optional[Any] = None) -> None:
-        """Dynamically updates execution context."""
-        self._category = category.upper()
-        self._layout = layout.lower()
-        if web_server:
-            self._web_server = web_server
-            if hasattr(web_server, "base_url") and web_server.base_url:
-                self._server_url = web_server.base_url
-
-    def run(self, **kwargs) -> DiagnosticResult:
-        progress_cb: Optional[Callable[[str, float], None]] = kwargs.get("progress_callback")
-        start_time = time.monotonic()
-
-        # Step 0: Validate hardware connection before starting
-        is_ready, not_ready_details = self._injector.check_ready()
-        if not is_ready:
-            return DiagnosticResult(
-                plugin_name=self.name,
-                target_identifier=f"Linux ({self._layout.upper()})",
-                status=DiagnosticStatus.FAILED,
-                overall_status=Severity.WARNING,
-                summary=not_ready_details[0] if not_ready_details else "USB no listo",
-                details=not_ready_details,
-            )
-
-        # Step 1: Prepare Payload
-        if progress_cb:
-            progress_cb("Generando payload...", 0.1)
-
-        payload_cmd = LinuxPayloadGenerator.get_bash_payload(
-            category=self._category,
+    def _build_stager_payload(self, category: EndpointCategory) -> str:
+        return LinuxPayloadGenerator.get_bash_payload(
+            category=category.value,
             server_url=self._server_url,
         )
 
-        # Capture watermark before HID typing to eliminate race conditions
-        watermark = self._web_server.get_report_watermark() if self._web_server else 0
-
-        # Step 2: Inject via USB HID
-        if progress_cb:
-            progress_cb("Inyectando HID...", 0.3)
-
-        try:
-            # Emulate Ctrl + Alt + t to open terminal on Linux Desktop
-            self._injector.press_combination("ctrl+alt", "t")
+    def _inject_stager(self, payload_cmd: str) -> None:
+        # Emulate Ctrl + Alt + t to open terminal on Linux Desktop
+        self._injector.press_combination("ctrl+alt", "t")
+        if not self._injector.dry_run:
             time.sleep(1.2)
-
-            # Write bash execution string and press ENTER (leading space avoids history)
-            self._injector.write_text(f" {payload_cmd}\n", layout=self._layout)
+        # Write bash execution string and press ENTER (leading space avoids history)
+        self._injector.write_text(f" {payload_cmd}\n", layout=self._layout)
+        if not self._injector.dry_run:
             time.sleep(0.5)
-            # Ensure process is disowned and close terminal cleanly
-            self._injector.write_text("disown -a 2>/dev/null || true\nexit\n", layout=self._layout)
+        # Ensure process is disowned and close terminal cleanly
+        self._injector.write_text("disown -a 2>/dev/null || true\nexit\n", layout=self._layout)
 
-        except Exception as inj_ex:
-            logger.error(f"HID injection failed: {inj_ex}")
-            if not self._injector.dry_run:
-                err_str = str(inj_ex).lower()
-                if "timeout" in err_str or "no responde" in err_str:
-                    details = ["Host no acepta HID", "Verifique cable de datos", "Use puerto USB (no PWR)"]
-                    summary = "Timeout USB HID"
-                elif "desconectado" in err_str:
-                    details = ["Cable desconectado", "Conecte puerto USB a PC", "Use cable de datos"]
-                    summary = "USB desconectado"
-                else:
-                    formatted = format_oled_error(inj_ex, context="HID", fallback_title="FALLO DE INYECCION")
-                    details = formatted.lines
-                    summary = formatted.title
+    def _build_dry_run_payload(self, category: EndpointCategory) -> Dict[str, Any]:
+        return build_linux_dry_run_payload(category)
 
-                return DiagnosticResult(
-                    plugin_name=self.name,
-                    target_identifier=f"Linux ({self._layout.upper()})",
-                    status=DiagnosticStatus.FAILED,
-                    overall_status=Severity.CRITICAL,
-                    summary=summary,
-                    details=details,
-                )
-
-        # Step 3: Await Telemetry over HTTP
-        if progress_cb:
-            progress_cb("Esperando telemetría...", 0.6)
-
-        report = None
-        if self._web_server:
-            report = self._web_server.wait_for_report(watermark=watermark, timeout_seconds=self._timeout_seconds)
-
-        # If in dry-run or simulated
-        if not report:
-            if self._injector.dry_run:
-                if progress_cb:
-                    progress_cb("Simulando reporte...", 0.85)
-                time.sleep(0.5)
-                report_data = {
-                    "os_type": "LINUX",
-                    "category": self._category,
-                    "hostname": "linux-client",
-                    "hardware": {
-                        "manufacturer": "Lenovo",
-                        "model": "ThinkPad T14 Gen 2",
-                        "serial": "PF2X9Y1Z",
-                        "os_name": "Ubuntu 22.04.4 LTS",
-                        "kernel": "5.15.0-105-generic",
-                        "cpu_model": "AMD Ryzen 5 PRO 5650U with Radeon Graphics",
-                        "ram_total_gb": 15.4,
-                        "ram_free_gb": 8.7,
-                    },
-                    "osi_network": {
-                        "l7_application": {
-                            "dns_servers": "192.168.1.1,1.1.1.1",
-                            "dns_ok": True,
-                            "http_status": 204,
-                            "captive_portal": False,
-                        },
-                        "l6_l5_session": {
-                            "active_tcp_conns": 18,
-                        },
-                        "l3_network": {
-                            "ip": "192.168.1.88/24",
-                            "gateway": "192.168.1.1",
-                            "ping_gateway": True,
-                            "ping_internet": True,
-                            "gateway_rtt_ms": "1.2",
-                            "mtu": "1500",
-                            "traceroute_hops": "1:192.168.1.1;2:10.10.0.1;3:8.8.8.8",
-                        },
-                        "l2_datalink": {
-                            "interface": "wlan0",
-                            "mac": "34:cf:f6:12:34:56",
-                            "speed": "N/A",
-                            "gateway_arp": "00:11:22:33:44:55",
-                            "wifi_ssid": "Corp_Lab_WiFi",
-                            "wifi_signal": "78",
-                        },
-                        "l1_physical": {
-                            "carrier": "1",
-                            "operstate": "up",
-                        },
-                    },
-                    "hardware_audit": {
-                        "system": {
-                            "manufacturer": "Lenovo",
-                            "model": "ThinkPad T14 Gen 2",
-                            "serial": "PF2X9Y1Z",
-                            "board_mfr": "Lenovo",
-                            "board_product": "20W0CTO1WW",
-                            "bios_version": "N34ET56W (1.56)",
-                            "bios_date": "2023-08-15",
-                            "os_name": "Ubuntu 22.04.4 LTS",
-                            "kernel": "5.15.0-105-generic",
-                        },
-                        "cpu": {
-                            "name": "AMD Ryzen 5 PRO 5650U with Radeon Graphics",
-                            "cores": 6,
-                            "threads": 12,
-                            "max_mhz": 4200,
-                            "current_mhz": 1800,
-                            "load_pct": 12.4,
-                            "temp_c": 44.5,
-                        },
-                        "memory": {
-                            "total_gb": 15.4,
-                            "free_gb": 8.7,
-                            "used_gb": 6.7,
-                            "usage_pct": 38.0,
-                        },
-                        "storage": {
-                            "physical_drives": [
-                                {"name": "nvme0n1", "model": "SAMSUNG_MZVLB512HBJQ", "size": "476.9G", "rotational": False, "bus": "nvme"}
-                            ],
-                            "volumes": [
-                                {"drive": "/dev/nvme0n1p2", "size": "470G", "used": "142G", "free": "304G", "use_pct": "32%", "mount": "/"}
-                            ],
-                        },
-                        "graphics": [
-                            {"name": "Advanced Micro Devices, Inc. [AMD/ATI] Cezanne [Radeon Vega Series / Radeon Vega Mobile Series]"}
-                        ],
-                        "battery": {
-                            "present": True,
-                            "charge_pct": 88,
-                            "status": "Discharging",
-                        },
-                    },
-                    "malware_audit": {
-                        "defenses": {
-                            "antivirus_name": "ClamAV",
-                            "antivirus_active": True,
-                            "firewall_enabled": True,
-                            "security_module": "AppArmor",
-                        },
-                        "suspicious_processes": [],
-                        "persistence": [
-                            {"type": "Systemd User", "name": "app.service", "path": "app.service", "location": "~/.config/systemd"}
-                        ],
-                        "network_c2": {
-                            "listening_ports": [
-                                {"port": 22}
-                            ],
-                            "established_connections": [],
-                            "hosts_file_hijack": False,
-                        },
-                        "recent_artifacts": [],
-                        "threat_score": 0,
-                        "threat_level": "BAJO",
-                    },
-                    "telemetry": {
-                        "cpu_percent": 12.4,
-                        "ram_percent": 38.0,
-                        "ip": "192.168.1.88/24",
-                        "gateway": "192.168.1.1",
-                        "mac": "34:cf:f6:12:34:56",
-                        "ping_gateway": True,
-                        "ping_internet": True,
-                        "antivirus_enabled": "ClamAV",
-                        "threat_level": "BAJO",
-                    },
-                }
-                rep_id = (
-                    self._web_server.store_local_report(
-                        os_type="LINUX",
-                        category=self._category,
-                        hostname="linux-client",
-                        telemetry=report_data["telemetry"],
-                        hardware=report_data["hardware"],
-                        hardware_audit=report_data["hardware_audit"],
-                        malware_audit=report_data["malware_audit"],
-                        osi_network=report_data["osi_network"],
-                    )
-                    if self._web_server
-                    else "mock-linux"
-                )
-                report = type("StoredReportMock", (), {
-                    "report_id": rep_id,
-                    "hostname": "linux-client",
-                    "os_type": "LINUX",
-                    "category": self._category,
-                    "hardware": report_data["hardware"],
-                    "hardware_audit": report_data["hardware_audit"],
-                    "malware_audit": report_data["malware_audit"],
-                    "osi_network": report_data["osi_network"],
-                    "telemetry": report_data["telemetry"],
-                    "overall_status": "OK",
-                    "ai_analysis": None,
-                })()
-
-        if not report:
-            return DiagnosticResult(
-                plugin_name=self.name,
-                target_identifier=f"Linux ({self._layout.upper()})",
-                status=DiagnosticStatus.FAILED,
-                overall_status=Severity.WARNING,
-                summary="Timeout esperando reporte",
-                details=["No se recibió HTTP POST", "Verifique cable y red RNDIS/ECM"],
-            )
-
-        # Step 4: Build Metrics & Result
-        if progress_cb:
-            progress_cb("Procesando métricas...", 0.95)
-
-        metrics: List[DiagnosticMetric] = []
-        details: List[str] = [
-            f"Host: {getattr(report, 'hostname', 'Linux')[:14]}",
-            f"Cat:  {self._category[:14]}",
-        ]
-
-        hw_data = getattr(report, "hardware", {}) or getattr(report, "telemetry", {}).get("hardware", {})
-        if hw_data:
-            mfr = hw_data.get("manufacturer") or ""
-            model = hw_data.get("model") or "PC"
-            hw_str = f"{mfr} {model}".strip()[:18]
-            metrics.append(DiagnosticMetric(name="Equipo", value=hw_str, status=Severity.INFO))
-            details.append(f"Eq:   {hw_str[:14]}")
-
-        osi_data = getattr(report, "osi_network", {}) or getattr(report, "telemetry", {}).get("osi_network", {})
-        hw_audit = getattr(report, "hardware_audit", {}) or getattr(report, "telemetry", {}).get("hardware_audit", {})
-        malware_audit = getattr(report, "malware_audit", {}) or getattr(report, "telemetry", {}).get("malware_audit", {})
-        t_data = getattr(report, "telemetry", {})
+    def _extract_legacy_category_metrics(
+        self,
+        category: EndpointCategory,
+        report: Any,
+        hw_data: Dict[str, Any],
+        osi_data: Dict[str, Any],
+        hw_audit: Dict[str, Any],
+        malware_audit: Dict[str, Any],
+        telemetry: Dict[str, Any],
+        metrics: List[DiagnosticMetric],
+        details: List[str],
+    ) -> Tuple[List[DiagnosticMetric], List[str], Severity]:
+        t_data = telemetry
         overall_severity = Severity.OK
 
         # Dedicated Hardware category processing
-        if (self._category == "HARDWARE" or "HARDWARE" in self._category) and hw_audit:
+        if category == EndpointCategory.HARDWARE and hw_audit:
             cpu_info = hw_audit.get("cpu", {})
             c_load = cpu_info.get("load_pct") or t_data.get("cpu_percent") or 0
             c_cores = cpu_info.get("cores")
@@ -606,7 +331,7 @@ class LinuxHIDPlugin(IDiagnosticPlugin):
                 f"DSK: {len(vols)} vol {'TMP:'+str(c_temp)+'C' if c_temp else ''}"[:14],
             ]
         # Dedicated Malware category processing
-        elif (self._category == "MALWARE" or "MALWARE" in self._category) and malware_audit:
+        elif category == EndpointCategory.MALWARE and malware_audit:
             def_info = malware_audit.get("defenses", {})
             av_name = def_info.get("antivirus_name") or t_data.get("antivirus_enabled") or "Ninguno"
             av_act = def_info.get("antivirus_active") if "antivirus_active" in def_info else (av_name != "Ninguno")
@@ -684,19 +409,19 @@ class LinuxHIDPlugin(IDiagnosticPlugin):
             dns_ok = l7.get("dns_ok")
             if dns_ok is not None:
                 dns_status = Severity.OK if dns_ok else Severity.CRITICAL
+                overall_severity = promote_severity(overall_severity, dns_status)
                 metrics.append(DiagnosticMetric(name="DNS Status", value="Resuelto" if dns_ok else "Fallo", status=dns_status))
 
-        elapsed_ms = int((time.monotonic() - start_time) * 1000)
+            root_use = t_data.get("root_disk_use_pct")
+            if root_use is not None:
+                r_pct = safe_float(root_use)
+                d_sev = Severity.CRITICAL if r_pct >= 95 else (Severity.WARNING if r_pct >= 85 else Severity.OK)
+                overall_severity = promote_severity(overall_severity, d_sev)
+                metrics.append(DiagnosticMetric(name="Disco /", value=f"{r_pct:.0f}% usado", status=d_sev))
 
-        return DiagnosticResult(
-            plugin_name=self.name,
-            target_identifier=f"Linux ({getattr(report, 'hostname', 'Host')})",
-            execution_time_ms=elapsed_ms,
-            status=DiagnosticStatus.SUCCESS,
-            overall_status=overall_severity,
-            summary=f"Diagnóstico {self._category} OK" if overall_severity != Severity.CRITICAL else f"Diagnóstico {self._category} CON ALERTAS",
-            details=details[:4],
-            metrics=metrics,
-            raw_output=json.dumps(t_data),
-            metadata={"report_id": getattr(report, "report_id", "latest"), "os_type": "LINUX"},
-        )
+            fail_cnt = t_data.get("failed_services_count")
+            if fail_cnt is not None and int(safe_float(fail_cnt)) > 0:
+                overall_severity = promote_severity(overall_severity, Severity.WARNING)
+                metrics.append(DiagnosticMetric(name="Serv. Fallidos", value=str(int(safe_float(fail_cnt))), status=Severity.WARNING))
+
+        return metrics, details[:4], overall_severity
