@@ -14,6 +14,7 @@
 ![Raspberry Pi](https://img.shields.io/badge/Raspberry%20Pi-A22846?style=for-the-badge&logo=Raspberry%20Pi&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white)
 ![Google Gemini](https://img.shields.io/badge/Gemini%20AI-8E75B2?style=for-the-badge&logo=googlegemini&logoColor=white)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue?style=for-the-badge)](LICENSE)
 
 <br/>
 
@@ -689,6 +690,7 @@ Numeración **BCM** definida en `ui/input_handler.py::DEFAULT_PINS`, `ui/display
 ```text
 rei/
 ├── AGENTS.md                        # Guía técnica y reglas de arquitectura para desarrollo
+├── LICENSE                          # Licencia GNU General Public License v3.0 (GPL-3.0)
 ├── README.md                        # Documentación principal del proyecto
 ├── install.sh                       # Instalador interactivo/CLI, buses HW, ConfigFS y systemd
 ├── main.py                          # Controlador REIApp, bucle 30 FPS y árbol de menús
@@ -760,6 +762,8 @@ rei/
 
 </div>
 
-Este repositorio no incluye todavía un archivo `LICENSE` en su raíz. Mientras no se publique una licencia explícita, todos los derechos quedan reservados a sus autores y cualquier uso o redistribución requiere autorización previa.
+Este proyecto se distribuye bajo la licencia **GNU General Public License v3.0 (GPL-3.0)**. Puedes usar, estudiar, modificar y redistribuir el software bajo los términos de esta licencia, manteniendo el mismo licenciamiento copyleft en cualquier obra derivada y sin garantía explícita ni implícita.
+
+Consulta el texto completo en el archivo [LICENSE](LICENSE).
 
 ---
