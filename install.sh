@@ -123,6 +123,50 @@ print_status() {
 }
 
 # ------------------------------------------------------------------------------
+# EDICIÓN DE config.txt (REGIÓN SIN FILTRO)
+# ------------------------------------------------------------------------------
+# El firmware de la Raspberry Pi solo lee config.txt durante el arranque, y las
+# secciones [cm4]/[cm5]/[pi5]/[all] condicionan la aplicación de dtparam y
+# dtoverlay a una familia de placas concreta. Añadir líneas al final del archivo
+# con ">>" puede dejarlas dentro de una sección ajena (p. ej. [pi5]) y hacer que
+# se ignoren silenciosamente en una Zero 2 W.
+#
+# config_txt_edit <archivo> <set|remove> [línea...]
+#   set    -> elimina esas líneas de cualquier sección y las reinserta en la
+#             región sin filtro (antes del primer encabezado de sección).
+#   remove -> elimina esas líneas de cualquier sección y no reinserta nada.
+config_txt_edit() {
+    local file="$1"; shift
+    local mode="$1"; shift
+    python3 - "$file" "$mode" "$@" <<'PYEOF'
+import re
+import sys
+
+path, mode, wanted = sys.argv[1], sys.argv[2], sys.argv[3:]
+
+with open(path) as fh:
+    text = fh.read()
+
+if wanted:
+    pattern = r"(?m)^[ \t]*(?:%s)[ \t]*\r?\n" % "|".join(re.escape(w) for w in wanted)
+    text = re.sub(pattern, "", text)
+    if mode == "set":
+        block = "".join(w + "\n" for w in wanted)
+        header = re.search(r"(?m)^[ \t]*\[[A-Za-z0-9_]+\][ \t]*\r?\n", text)
+        if header:
+            before = text[:header.start()].rstrip("\n")
+            text = before + "\n\n" + block + "\n" + text[header.start():]
+        else:
+            text = text.rstrip("\n") + "\n\n" + block
+    # Colapsa líneas en blanco sobrantes (config.txt no las usa y se acumulan).
+    text = re.sub(r"\n{3,}", "\n\n", text)
+
+with open(path, "w") as fh:
+    fh.write(text)
+PYEOF
+}
+
+# ------------------------------------------------------------------------------
 # VERIFICACIÓN DE PRIVILEGIOS
 # ------------------------------------------------------------------------------
 check_root() {
@@ -143,6 +187,10 @@ do_install() {
     center_text "${CLR_BOLD}${CLR_GREEN}INICIANDO PROCESO DE AUTOINSTALACIÓN DE REI${CLR_RESET}"
     center_divider "─" 50
     echo ""
+
+    # Se pone a 1 si se han tocado los parámetros de arranque del firmware:
+    # el DT solo se reconstruye al reiniciar, no en caliente.
+    NEED_REBOOT=0
 
     # 1. Validación de Entorno
     print_status "step" "Paso 1/5: Verificando directorios y arquitectura..."
@@ -207,31 +255,213 @@ do_install() {
     echo ""
 
     # 3. Habilitación de Módulos de Hardware (I2C & SPI) y Modo Silencioso
-    print_status "step" "Paso 3/5: Habilitando interfaces de hardware (I2C / SPI) y arranque limpio..."
+    print_status "step" "Paso 3/5: Habilitando interfaces de hardware (I2C / SPI / USB OTG) y arranque limpio..."
     modprobe i2c-dev 2>/dev/null || true
     modprobe spi-bcm2835 2>/dev/null || true
     modprobe spidev 2>/dev/null || true
+    modprobe dwc2 2>/dev/null || true
+    modprobe libcomposite 2>/dev/null || true
     
     # Habilitar en /etc/modules si no está presente
     if [ -f "/etc/modules" ]; then
         grep -qxF "i2c-dev" /etc/modules || echo "i2c-dev" >> /etc/modules
         grep -qxF "spi-bcm2835" /etc/modules || echo "spi-bcm2835" >> /etc/modules
         grep -qxF "spidev" /etc/modules || echo "spidev" >> /etc/modules
+        grep -qxF "dwc2" /etc/modules || echo "dwc2" >> /etc/modules
+        grep -qxF "libcomposite" /etc/modules || echo "libcomposite" >> /etc/modules
     fi
 
     # Configuración de Raspberry Pi config.txt si existe
+    # Las líneas se escriben en la región sin filtro: el firmware solo lee
+    # config.txt al arrancar, así que un reinicio es obligatorio para que
+    # SPI (/dev/spidev0.0), I2C (/dev/i2c-1) y USB OTG (/dev/hidg0) existan.
     for boot_cfg in "/boot/firmware/config.txt" "/boot/config.txt"; do
         if [ -f "$boot_cfg" ]; then
-            if ! grep -q "^dtparam=i2c_arm=on" "$boot_cfg"; then
-                echo "dtparam=i2c_arm=on" >> "$boot_cfg"
-            fi
-            if ! grep -q "^dtparam=spi=on" "$boot_cfg"; then
-                echo "dtparam=spi=on" >> "$boot_cfg"
-            fi
-            print_status "info" "Interfaces I2C/SPI habilitadas en ${boot_cfg}"
+            config_txt_edit "$boot_cfg" set \
+                "dtparam=spi=on" \
+                "dtparam=i2c_arm=on" \
+                "dtoverlay=dwc2,dr_mode=peripheral"
+            print_status "info" "Interfaces I2C/SPI y USB OTG (dwc2,dr_mode=peripheral) habilitadas en ${boot_cfg}"
+            NEED_REBOOT=1
             break
         fi
     done
+
+    # 3.1 Aislamiento de Red (NetworkManager & dhcpcd) y Configuración de dnsmasq
+    print_status "info" "Configurando aislamiento de red en usb0 y servidor DHCP/DNS dnsmasq..."
+    if [ -d "/etc/NetworkManager/conf.d" ] || [ -f "/etc/NetworkManager/NetworkManager.conf" ]; then
+        mkdir -p /etc/NetworkManager/conf.d
+        cat > "/etc/NetworkManager/conf.d/99-rei-usb.conf" << 'EOF'
+[keyfile]
+unmanaged-devices=interface-name:usb*;interface-name:rndis*;interface-name:ecm*
+EOF
+        systemctl reload NetworkManager 2>/dev/null || nmcli general reload 2>/dev/null || true
+        print_status "info" "Regla NetworkManager unmanaged aplicada (/etc/NetworkManager/conf.d/99-rei-usb.conf)."
+    fi
+
+    if [ -f "/etc/dhcpcd.conf" ]; then
+        if ! grep -q "denyinterfaces usb\* rndis\* ecm\*" /etc/dhcpcd.conf; then
+            echo "denyinterfaces usb* rndis* ecm*" >> /etc/dhcpcd.conf
+            print_status "info" "Directiva denyinterfaces añadida a /etc/dhcpcd.conf."
+        fi
+    fi
+
+    mkdir -p /etc/dnsmasq.d
+    cat > "/etc/dnsmasq.d/rei-usb.conf" << 'EOF'
+port=0
+interface=usb0
+bind-dynamic
+dhcp-authoritative
+except-interface=wlan0
+except-interface=eth0
+dhcp-range=10.0.0.2,10.0.0.10,255.255.255.0,12h
+# CRÍTICO: dhcp-option=3 vacío evita que el host tome a la Raspberry como gateway de Internet
+dhcp-option=3
+# CRÍTICO: dhcp-option=6 vacío evita redirigir consultas DNS del host a la Pi
+dhcp-option=6
+EOF
+    if [ -f "/etc/dnsmasq.conf" ]; then
+        sed -i 's|^#conf-dir=/etc/dnsmasq.d/,\*\.conf|conf-dir=/etc/dnsmasq.d/,*.conf|' /etc/dnsmasq.conf 2>/dev/null || true
+    fi
+    systemctl unmask dnsmasq >/dev/null 2>&1 || true
+    systemctl enable dnsmasq >/dev/null 2>&1 || true
+    systemctl restart dnsmasq >/dev/null 2>&1 || true
+    print_status "info" "Configuración aislada de dnsmasq para usb0 establecida y servicio habilitado."
+
+    # 3.2 Creación del Script de Gadget Compuesto (/usr/local/bin/usb_gadget.sh)
+    cat > "/usr/local/bin/usb_gadget.sh" << 'EOF'
+#!/bin/bash
+# REI_MODE=MODO_TECLADO_HID_LINUX
+modprobe libcomposite 2>/dev/null || true
+cd /sys/kernel/config/usb_gadget/ 2>/dev/null || exit 0
+
+# Limpieza rigurosa de ConfigFS en caliente
+for dir in /sys/kernel/config/usb_gadget/*; do
+    if [ -d "$dir" ]; then
+        echo "" > "$dir/UDC" 2>/dev/null || true
+        sleep 0.1
+        rm -f "$dir"/os_desc/* 2>/dev/null || true
+        rm -f "$dir"/configs/*/* 2>/dev/null || true
+        rmdir "$dir"/functions/*/*/* 2>/dev/null || true
+        rmdir "$dir"/functions/*/* 2>/dev/null || true
+        rmdir "$dir"/functions/* 2>/dev/null || true
+        rmdir "$dir"/configs/*/strings/* 2>/dev/null || true
+        rmdir "$dir"/configs/* 2>/dev/null || true
+        rmdir "$dir"/strings/* 2>/dev/null || true
+        rmdir "$dir" 2>/dev/null || true
+    fi
+done
+
+if [ -d rei ]; then
+    echo "" > rei/UDC 2>/dev/null || true
+    sleep 0.1
+    rm -f rei/os_desc/* 2>/dev/null || true
+    rm -f rei/configs/*/* 2>/dev/null || true
+    rmdir rei/functions/*/*/* 2>/dev/null || true
+    rmdir rei/functions/*/* 2>/dev/null || true
+    rmdir rei/functions/* 2>/dev/null || true
+    rmdir rei/configs/*/strings/* 2>/dev/null || true
+    rmdir rei/configs/* 2>/dev/null || true
+    rmdir rei/strings/* 2>/dev/null || true
+    rmdir rei 2>/dev/null || true
+fi
+
+mkdir -p rei
+cd rei || exit 1
+
+echo 0x1d6b > idVendor
+echo 0x0104 > idProduct
+echo 0x0102 > bcdDevice
+echo 0x0200 > bcdUSB
+
+# Declarar clase compuesta IAD (Interface Association Descriptor) para usbccgp
+echo 0xEF > bDeviceClass
+echo 0x02 > bDeviceSubClass
+echo 0x01 > bDeviceProtocol
+
+mkdir -p strings/0x409
+echo "fedcba9876543210" > strings/0x409/serialnumber
+echo "REI" > strings/0x409/manufacturer
+echo "REI Diagnostic Hub" > strings/0x409/product
+
+mkdir -p configs/c.1/strings/0x409
+echo "Config 1" > configs/c.1/strings/0x409/configuration
+echo 250 > configs/c.1/MaxPower
+
+# Habilitar descriptores de sistema operativo de Microsoft (MS OS 1.0)
+echo 1 > os_desc/use 2>/dev/null || true
+echo 0xcd > os_desc/b_vendor_code 2>/dev/null || true
+echo MSFT100 > os_desc/qw_sign 2>/dev/null || true
+
+# 1. RNDIS (Windows / Linux) - ENLAZADA PRIMERO (Interfaz 0 y 1)
+mkdir -p functions/rndis.usb0 2>/dev/null || true
+if [ -d functions/rndis.usb0 ]; then
+    echo "02:11:22:33:44:57" > functions/rndis.usb0/host_addr 2>/dev/null || true
+    echo "02:11:22:33:44:58" > functions/rndis.usb0/dev_addr 2>/dev/null || true
+    mkdir -p functions/rndis.usb0/os_desc/interface.rndis 2>/dev/null || true
+    echo RNDIS > functions/rndis.usb0/os_desc/interface.rndis/compatible_id 2>/dev/null || true
+    echo 5162001 > functions/rndis.usb0/os_desc/interface.rndis/sub_compatible_id 2>/dev/null || true
+    ln -s functions/rndis.usb0 configs/c.1/ 2>/dev/null || true
+    ln -s configs/c.1 os_desc 2>/dev/null || ln -s ../configs/c.1 os_desc/c.1 2>/dev/null || true
+fi
+
+# 2. Teclado HID (/dev/hidg0) - ENLAZADA SEGUNDO (Interfaz 2)
+mkdir -p functions/hid.usb0
+echo 1 > functions/hid.usb0/protocol
+echo 1 > functions/hid.usb0/subclass
+echo 8 > functions/hid.usb0/report_length
+# Inyectar descriptor estándar de teclado de 63 bytes en Base64 para evitar truncamiento por bytes nulos
+echo "BQEJBqEBBQcZ4CnnFQAlAXUBlQiBApUBdQiBA5UFdQEFCBkBKQWRApUBdQORA5UGdQgVACVlBQcZACllgQDA" | base64 -d > functions/hid.usb0/report_desc
+ln -s functions/hid.usb0 configs/c.1/ 2>/dev/null || true
+
+UDC_DEV=$(ls /sys/class/udc 2>/dev/null | head -n 1)
+if [ -n "$UDC_DEV" ]; then
+    echo "$UDC_DEV" > UDC
+fi
+
+# 4. Configurar IP en usb0 y reiniciar dnsmasq de forma aislada
+GADGET_IP="10.0.0.1"
+if ip -4 addr show wlan0 2>/dev/null | grep -q "inet 10.0.0."; then
+    GADGET_IP="172.20.0.1"
+fi
+
+for i in $(seq 1 6); do
+    if ip link show usb0 >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.5
+done
+
+if ip link show usb0 >/dev/null 2>&1; then
+    ip link set usb0 up 2>/dev/null || true
+    ip addr flush dev usb0 2>/dev/null || true
+    ip addr add ${GADGET_IP}/24 dev usb0 2>/dev/null || true
+    systemctl restart dnsmasq 2>/dev/null || true
+fi
+
+# Asegurar permisos de acceso a /dev/hidg0
+chmod 666 /dev/hidg0 2>/dev/null || true
+EOF
+    chmod 755 "/usr/local/bin/usb_gadget.sh"
+
+    # 3.3 Servicio Systemd usb_gadget.service
+    cat > "/etc/systemd/system/usb_gadget.service" << 'EOF'
+[Unit]
+Description=USB HID/Net Gadget Initialization
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /usr/local/bin/usb_gadget.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sysinit.target
+EOF
+    chmod 644 "/etc/systemd/system/usb_gadget.service"
+    systemctl daemon-reload 2>/dev/null || true
+    systemctl enable usb_gadget.service 2>/dev/null || true
+    print_status "info" "Servicio usb_gadget.service configurado y habilitado."
 
     # Configuración de arranque silencioso en cmdline.txt para evitar parpadeos de consola
     for cmdline_cfg in "/boot/firmware/cmdline.txt" "/boot/cmdline.txt"; do
@@ -377,6 +607,21 @@ EOF
         print_status "info" "Servicios habilitados para el próximo arranque (autoinicio configurado)."
     fi
 
+    if [ "${NEED_REBOOT:-0}" = "1" ]; then
+        echo ""
+        center_divider "━" 68
+        center_text "${CLR_BOLD}${CLR_YELLOW}⚠ REINICIO REQUERIDO${CLR_RESET}"
+        center_divider "━" 68
+        echo ""
+        center_text "${CLR_WHITE}El firmware de la Raspberry Pi solo lee config.txt al arrancar.${CLR_RESET}"
+        center_text "${CLR_WHITE}Sin reiniciar no existirán:${CLR_RESET}"
+        center_text "${CLR_CYAN}/dev/spidev0.0${CLR_RESET}  (OLED SH1106 y splash de arranque)"
+        center_text "${CLR_CYAN}/dev/i2c-1${CLR_RESET}      (PiSugar 3 UPS)"
+        center_text "${CLR_CYAN}/dev/hidg0${CLR_RESET}      (inyección HID USB)"
+        echo ""
+        center_text "${CLR_BOLD}${CLR_YELLOW}Ejecuta: sudo reboot${CLR_RESET}"
+    fi
+
     echo ""
     center_divider "━" 68
     center_text "${CLR_BOLD}${CLR_GREEN}✔ INSTALACIÓN DE REI COMPLETADA EXITOSAMENTE${CLR_RESET}"
@@ -417,6 +662,14 @@ do_uninstall() {
         print_status "info" "Splash de arranque deshabilitado."
     fi
 
+    if systemctl is-active --quiet "usb_gadget.service" 2>/dev/null; then
+        systemctl stop "usb_gadget.service" 2>/dev/null || true
+    fi
+    if systemctl is-enabled --quiet "usb_gadget.service" 2>/dev/null; then
+        systemctl disable "usb_gadget.service" 2>/dev/null || true
+        print_status "info" "Servicio usb_gadget.service deshabilitado."
+    fi
+
     if [ -f "${SERVICE_PATH}" ]; then
         rm -f "${SERVICE_PATH}"
         print_status "info" "Archivo de servicio ${SERVICE_PATH} eliminado."
@@ -427,10 +680,48 @@ do_uninstall() {
         print_status "info" "Archivo de servicio ${SPLASH_SERVICE_PATH} eliminado."
     fi
 
+    if [ -f "/etc/systemd/system/usb_gadget.service" ]; then
+        rm -f "/etc/systemd/system/usb_gadget.service"
+        print_status "info" "Archivo de servicio usb_gadget.service eliminado."
+    fi
+
     if [ -f "${SPLASH_BIN_PATH}" ]; then
         rm -f "${SPLASH_BIN_PATH}"
         print_status "info" "Binario de splash ${SPLASH_BIN_PATH} eliminado."
     fi
+
+    if [ -f "/usr/local/bin/usb_gadget.sh" ]; then
+        rm -f "/usr/local/bin/usb_gadget.sh"
+        print_status "info" "Script /usr/local/bin/usb_gadget.sh eliminado."
+    fi
+
+    if [ -f "/etc/NetworkManager/conf.d/99-rei-usb.conf" ]; then
+        rm -f "/etc/NetworkManager/conf.d/99-rei-usb.conf"
+        systemctl reload NetworkManager 2>/dev/null || nmcli general reload 2>/dev/null || true
+        print_status "info" "Regla NetworkManager /etc/NetworkManager/conf.d/99-rei-usb.conf eliminada."
+    fi
+
+    if [ -f "/etc/dnsmasq.d/rei-usb.conf" ]; then
+        rm -f "/etc/dnsmasq.d/rei-usb.conf"
+        systemctl restart dnsmasq 2>/dev/null || true
+        print_status "info" "Configuración dnsmasq /etc/dnsmasq.d/rei-usb.conf eliminada."
+    fi
+
+    if [ -f "/etc/dhcpcd.conf" ]; then
+        sed -i '/denyinterfaces usb\* rndis\* ecm\*/d' /etc/dhcpcd.conf 2>/dev/null || true
+        print_status "info" "Directiva denyinterfaces removida de /etc/dhcpcd.conf."
+    fi
+
+    # Rollback simétrico de los parámetros de arranque del firmware.
+    for boot_cfg in "/boot/firmware/config.txt" "/boot/config.txt"; do
+        if [ -f "$boot_cfg" ]; then
+            config_txt_edit "$boot_cfg" remove \
+                "dtparam=spi=on" \
+                "dtparam=i2c_arm=on" \
+                "dtoverlay=dwc2,dr_mode=peripheral"
+            print_status "info" "Parámetros SPI/I2C/USB OTG eliminados de ${boot_cfg}."
+        fi
+    done
 
     if [ -d "${PROJECT_DIR}/.venv" ]; then
         rm -rf "${PROJECT_DIR}/.venv"
